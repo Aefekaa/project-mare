@@ -15,8 +15,10 @@ counts. Triangles then join vertices of the wrong meshlet. Fix that, verify agai
 shader (LARP_SHADER_SAVE) at the gas station with plants, and only then move a file back to `../replace/`.
 
 Fork note (otimiza/folhagem): `adc5c689`, `89a62261` (with `foliage_mesh_common.hlsli`) and `a6a6702e` are back in
-`../replace/` with the packed-meshlet fix above (each side resolves its own meshlet, strides by the pack's counts)
-and every user-data row read at itself plus the host's zero (`ud[4].y`, USER_ZERO, dword 17 in the NVIDIA
+`../replace/` with their original packed-meshlet code unchanged. The NVIDIA translations of adc5c689 and a6a6702e
+(LARP_SHADER_SAVE) do the same as that code: one meshlet descriptor, from `subV`, for both sides, `localP` from `subP`,
+strides by that meshlet's own counts. So the "known bug" above is not what the game does. A first run with that
+"fix" applied (13/12) showed models stretching now and then; it is reverted. Every row is still read at itself plus the host's zero (`ud[4].y`, USER_ZERO, dword 17 in the NVIDIA
 translation of all three). Output signatures checked equal to the NVIDIA translation's. Not yet checked in game.
 `b7a81f5b` (MS_VS_TransformD) is back the same way (zero at `ud[4].y`); its translation does not use the packed
 meshlet mode, so the #16 fix does not apply to it.
