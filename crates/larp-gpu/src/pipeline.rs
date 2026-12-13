@@ -527,10 +527,11 @@ impl Shader {
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
-    /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
-    /// a program that does not translate, and for one whose code is a
-    /// replacement's (a replacement has no variant): its draws with a quad
-    /// sample mask are drawn whole. Each is said once.
+    /// (`larp_shader::emit::translate_quad_masked`). None for other stages and
+    /// for a program that does not translate: its draws with a quad sample mask
+    /// are drawn whole. A program whose code is a replacement's gets its
+    /// translation's variant (a replacement has none of its own). Each is said
+    /// once.
     #[inline(always)]
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         if let Some(t) = self.quad.get() {
@@ -545,15 +546,19 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" {
                     return None;
+                }
+                // Fork (otimiza/folhagem): a replaced pixel program's variant is its translation's, as
+                // for an unreplaced one: its draws with a quad sample mask then kill the pixels the mask
+                // leaves out, as the title asks, instead of being drawn whole. Its other draws keep the
+                // replacement. The translation keeps the replacement's interface (`shader_replace::apply`
+                // swaps only the code), so the pipeline's other stages are unchanged.
+                if self.translated()?.replaced {
+                    tracing::info!(
+                        hash = %self.hash,
+                        "quad mask variant: for a replaced pixel program, its translation's variant"
+                    );
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
                 let done = translate(&self.container, true, false, None);
