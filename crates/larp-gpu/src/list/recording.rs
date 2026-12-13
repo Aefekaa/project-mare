@@ -9,11 +9,11 @@
 //! workers all run above the recording threads, so the long recording tasks
 //! at the end of a frame wait behind them and the frame is submitted late.
 //!
-//! By default a thread that resets one of the title's lists is raised to
+//! With `on`, a thread that resets one of the title's lists is raised to
 //! the job threads' level: `HIGHEST`, or the title's priority cap where
 //! there is one ([`title_priority_cap`]). A thread already there or above is
-//! left alone, and nothing is ever lowered below where it was. `off` keeps
-//! the title's own priorities. `ab` switches at every frame-rate line of the
+//! left alone, and nothing is ever lowered below where it was. Unset (or
+//! `off`) keeps the title's own priorities. `ab` switches at every frame-rate line of the
 //! log, which then says how the frames above it ran, for an A/B in one run
 //! (a thread follows at its next list reset, so the windows are not quite
 //! clean at their edges).
@@ -22,7 +22,11 @@
 //! -3.6 ms a frame on 8 cores and -6.1 ms limited to 6. On a Ryzen 5 5600X
 //! (6C/12T, cap `ABOVE_NORMAL`), 28 raised against 28 plain five-second
 //! windows of city driving, fitted on draws: -3.7 ms a frame (se 1.5) and
-//! 4.2 fewer frames of 65 ms or more a window (se 1.1; 9.3 plain).
+//! 4.2 fewer frames of 65 ms or more a window (se 1.1; 9.3 plain), and the
+//! windows' 95th percentile 5.8 ms lower (se 2.3). Off by default: on a
+//! Ryzen 5 7600X limited to 8 logical processors, standing still with the
+//! GPU the limit, the mean was the same and the windows' 99th percentile
+//! 4.4 ms higher (se 1.2).
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -52,13 +56,13 @@ fn parse(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
         Some(v) if v.eq_ignore_ascii_case("ab") => Mode::Ab,
         Some(v)
-            if ["0", "off", "normal", "false"]
+            if ["1", "on", "true", "raise", "raised"]
                 .iter()
                 .any(|w| v.eq_ignore_ascii_case(w)) =>
         {
-            Mode::Off
+            Mode::On
         }
-        _ => Mode::On,
+        _ => Mode::Off,
     }
 }
 
@@ -70,7 +74,7 @@ fn mode() -> Mode {
             tracing::info!(
                 mode = ?mode,
                 level = target(cap()),
-                "recording threads: the title's threads that record lists run at its job threads' level (LARP_RECORD_PRIORITY=off keeps the title's)"
+                "recording threads: the title's threads that record lists run at its job threads' level (LARP_RECORD_PRIORITY)"
             );
         }
         mode
@@ -213,12 +217,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn on_unless_switched_off() {
-        assert_eq!(parse(None), Mode::On);
-        for off in ["0", "off", "OFF", " normal ", "false"] {
-            assert_eq!(parse(Some(off)), Mode::Off, "{off}");
+    fn off_unless_asked_for() {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("OFF"),
+            Some(" normal "),
+            Some("2"),
+        ] {
+            assert_eq!(parse(off), Mode::Off, "{off:?}");
         }
-        for on in ["", "1", "on", "ON", "2"] {
+        for on in ["1", "on", "ON", " On ", "true", "raise"] {
             assert_eq!(parse(Some(on)), Mode::On, "{on}");
         }
         assert_eq!(parse(Some("AB")), Mode::Ab);
