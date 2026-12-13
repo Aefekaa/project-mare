@@ -13,3 +13,17 @@ meshlet is chosen from the vertex-side index `subV`, but the triangle side index
 triangle list with `localP`/`subP`, and strides use each meshlet's own counts instead of the pack
 counts. Triangles then join vertices of the wrong meshlet. Fix that, verify against the translated
 shader (LARP_SHADER_SAVE) at the gas station with plants, and only then move a file back to `../replace/`.
+
+Fork note (otimiza/folhagem): `adc5c689`, `89a62261` (with `foliage_mesh_common.hlsli`) and `a6a6702e` are back in
+`../replace/` with the packed-meshlet fix above (each side resolves its own meshlet, strides by the pack's counts)
+and every user-data row read at itself plus the host's zero (`ud[4].y`, USER_ZERO, dword 17 in the NVIDIA
+translation of all three). Output signatures checked equal to the NVIDIA translation's. Not yet checked in game.
+`b7a81f5b` (MS_VS_TransformD) is back the same way (zero at `ud[4].y`); its translation does not use the packed
+meshlet mode, so the #16 fix does not apply to it.
+
+The graphics-stage replacements retired for #109 / #31 / #63 (no `USER_ZERO`) are back too, each reading the zero
+where its own NVIDIA translation has it: `ud[4].y` for `prop_foliage_gbuffer.hlsli` (64ea0f34, 6539386a),
+`43e24028`, `43fc2af1` and `ped_mesh_common.hlsli` (f841ad74, 5bd95fde); `ud[3].w` for `tiled_light_rect.hlsli`
+(1d7b3021, 23f70fe3, 25ebc920, 72c739b6) and `2d0cace6`; `ud[2].z` for `456f02b5`. The cbuffer sizes equal the
+translations'. Input/output signatures checked equal (f841ad74 differs only in element order, same registers).
+`e732a8b4` stays retired (`crates/larp-gpu/src/retired_shaders.rs`).

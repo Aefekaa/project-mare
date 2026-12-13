@@ -15,6 +15,10 @@
 
 cbuffer UserData : register(b0, space0)
 {
+    // Row 3 .w (dword 15): the dword the host sets to 0 on NVIDIA (USER_ZERO, LarpCity
+    // #2811), where the NVIDIA translation of this program has it. Every other row is read at itself
+    // plus that zero, as the translation does: the driver returns stale root constants for some reads
+    // at a row the code names (black objects, flicker, tree models swapping: #109, #31, #63).
     uint4 ud[4];
 };
 
@@ -56,9 +60,10 @@ struct PSIn
 
 uint2 main(PSIn inp) : SV_Target0
 {
-    const uint tab0        = ud[2].x;
-    const uint flagBits    = ud[2].z;
-    const uint hairInstIdx = ud[3].y;
+    const uint udZero = ud[3].w;
+    const uint tab0        = ud[2u + udZero].x;
+    const uint flagBits    = ud[2u + udZero].z;
+    const uint hairInstIdx = ud[3u + udZero].y;
 
     uint px = uint(inp.pos.x);
     uint py = uint(inp.pos.y);

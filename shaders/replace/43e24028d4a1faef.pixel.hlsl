@@ -22,7 +22,11 @@
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[4];
+    // Row 4 .y (dword 17): the dword the host sets to 0 on NVIDIA (USER_ZERO, LarpCity
+    // #2811), where the NVIDIA translation of this program has it. Every other row is read at itself
+    // plus that zero, as the translation does: the driver returns stale root constants for some reads
+    // at a row the code names (black objects, flicker, tree models swapping: #109, #31, #63).
+    uint4 ud[5];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -97,10 +101,11 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint tabA   = ud[2].x;
-    const uint tabB   = ud[2].y;
-    const uint tabC   = ud[2].z;
-    const uint matOff = ud[3].z;
+    const uint udZero = ud[4].y;
+    const uint tabA   = ud[2u + udZero].x;
+    const uint tabB   = ud[2u + udZero].y;
+    const uint tabC   = ud[2u + udZero].z;
+    const uint matOff = ud[3u + udZero].z;
 
     // 1. Vectorized load of all 5 material texture slots (matOff + 0, +4, +12, +16, +20).
     uint matBase;

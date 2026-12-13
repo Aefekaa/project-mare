@@ -2018,8 +2018,10 @@ mod tests {
 
     #[test]
     fn retired_replacements_match_whole_names_only() {
-        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
-        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(!retired("adc5c689b0552cc2.mesh.dxil"));
+        assert!(!retired("b7a81f5b96f4ca93.mesh.dxil"));
+        assert!(retired("e732a8b4bea4c0dd.vertex.dxil"));
+        assert!(retired("e732a8b4bea4c0dd.vertex.views"));
         assert!(retired("6697dff15287e544.compute.dxil"));
         assert!(!retired("6697dff15287e544.pixel.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));

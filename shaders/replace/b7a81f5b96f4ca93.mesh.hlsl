@@ -20,7 +20,9 @@
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[4];
+    // Row 4 .y (dword 17): the dword the host sets to 0 on NVIDIA (USER_ZERO, LarpCity #2811), where
+    // the NVIDIA translation of this program has it; every other row is read at itself plus it.
+    uint4 ud[5];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -96,11 +98,12 @@ void main(
     out vertices VertexOut verts[128],
     out indices uint3 tris[128])
 {
-    const uint tab0         = ud[2].x;
-    const uint tab1         = ud[2].y;
-    const uint tab2         = ud[2].z;
-    const uint meshletParam = ud[3].y;
-    const uint drawConstOff = ud[3].z;
+    const uint udZero       = ud[4].y;
+    const uint tab0         = ud[2u + udZero].x;
+    const uint tab1         = ud[2u + udZero].y;
+    const uint tab2         = ud[2u + udZero].z;
+    const uint meshletParam = ud[3u + udZero].y;
+    const uint drawConstOff = ud[3u + udZero].z;
     const uint gid          = groupId.x;
 
     uint meshletBase;

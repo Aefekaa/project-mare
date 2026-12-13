@@ -21,6 +21,10 @@
 
 cbuffer UserData : register(b0, space0)
 {
+    // Row 2 .z (dword 10): the dword the host sets to 0 on NVIDIA (USER_ZERO, LarpCity
+    // #2811), where the NVIDIA translation of this program has it. Every other row is read at itself
+    // plus that zero, as the translation does: the driver returns stale root constants for some reads
+    // at a row the code names (black objects, flicker, tree models swapping: #109, #31, #63).
     uint4 ud[3];
 };
 
@@ -75,8 +79,9 @@ struct PSInput
 
 float4 main(PSInput input) : SV_Target0
 {
-    const uint tabA = ud[2].x;
-    const uint tabB = ud[2].y;
+    const uint udZero = ud[2].z;
+    const uint tabA = ud[2u + udZero].x;
+    const uint tabB = ud[2u + udZero].y;
     const float2 uv = input.uv;
 
     // Sample pre-pass CoC texture (table B + 0x60, s0 linear clamp).

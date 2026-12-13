@@ -28,7 +28,11 @@
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[3];
+    // Row 3 .w (dword 15): the dword the host sets to 0 on NVIDIA (USER_ZERO, LarpCity
+    // #2811), where the NVIDIA translation of this program has it. Every other row is read at itself
+    // plus that zero, as the translation does: the driver returns stale root constants for some reads
+    // at a row the code names (black objects, flicker, tree models swapping: #109, #31, #63).
+    uint4 ud[4];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -66,10 +70,11 @@ static const float2 TILE_CORNERS[6] = {
 
 float4 main(uint vid : SV_VertexID) : SV_Position
 {
-    const uint tabA     = ud[2].x;
-    const uint tabB     = ud[2].y;
-    const uint matClass = ud[2].z;
-    const uint mode     = ud[2].w;
+    const uint udZero = ud[3].w;
+    const uint tabA     = ud[2u + udZero].x;
+    const uint tabB     = ud[2u + udZero].y;
+    const uint matClass = ud[2u + udZero].z;
+    const uint mode     = ud[2u + udZero].w;
 
     // Constant buffer b5 at table A + 0x1640 (dword 1424).
     uint cb5Base;

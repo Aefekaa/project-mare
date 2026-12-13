@@ -12,7 +12,11 @@
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[4];
+    // Rows 0-3: the program's user data. Row 4 .y: the dword the host sets to 0 on NVIDIA
+    // (USER_ZERO, LarpCity #2811), at the place the translation's interface gives it (dword 17
+    // for this program). Every row is read at itself plus that zero, as the translation does: the
+    // driver returns stale root constants for some reads at a row the code names.
+    uint4 ud[5];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -396,10 +400,12 @@ void main(
     out vertices MeshVert verts[128],
     out indices  uint3    tris[128])
 {
-    uint tab0      = ud[2].x;
-    uint tab1      = ud[2].y;
-    uint tab2      = ud[2].z;
-    uint packedCmd = ud[3].y;
+    uint udZero    = ud[4].y;
+    uint4 udRow2   = ud[2u + udZero];
+    uint tab0      = udRow2.x;
+    uint tab1      = udRow2.y;
+    uint tab2      = udRow2.z;
+    uint packedCmd = ud[3u + udZero].y;
 
     uint gid       = groupId.x;
     uint packShift = packedCmd >> 29;
@@ -408,24 +414,30 @@ void main(
     uint   meshletHdr0  = meshletBuf.buf.Load(meshletBuf.base);
     uint   meshletCount = meshletHdr0 & 131071u;
 
+    // Packed groups (#16): a vertex thread works for meshlet subV = tid / packV and a triangle
+    // thread for meshlet subP = tid / packP; each side reads its own meshlet, and both step by
+    // the pack's counts (the first meshlet's descriptor word).
     uint baseMeshlet = gid;
-    uint meshletSlot = gid;
-    uint subV = 0u;
-    uint subP = 0u;
+    uint subV  = 0u;
+    uint subP  = 0u;
+    uint packV = 0u;
+    uint packP = 0u;
 
     if (packShift != 0u)
     {
         baseMeshlet = gid << packShift;
         uint packWord = meshletBuf.buf.Load(meshletBuf.base + 12u);
-        uint packV = (packWord & 127u) + 1u;
-        uint packP = ((packWord >> 7) & 127u) + 1u;
+        packV = (packWord & 127u) + 1u;
+        packP = ((packWord >> 7) & 127u) + 1u;
         subV = tid / packV;
         subP = tid / packP;
-        meshletSlot = baseMeshlet + subV;
     }
+    uint slotV = baseMeshlet + subV;
+    uint slotP = baseMeshlet + subP;
 
-    uint instSlot   = meshletSlot / meshletCount;
-    uint subMeshlet = meshletSlot % meshletCount;
+    uint instSlot    = slotV / meshletCount;
+    uint subMeshlet  = slotV % meshletCount;
+    uint subMeshletP = slotP % meshletCount;
 
     uint totalPacked = 0u;
     if (((packedCmd & 0x08000000u) != 0u) && (packShift != 0u))
@@ -437,10 +449,12 @@ void main(
 
     uint  idxByteBase = meshletBuf.buf.Load(meshletBuf.base + 4u);
     uint2 mDesc       = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshlet << 4)));
+    uint2 mDescP      = (subMeshletP == subMeshlet) ? mDesc
+                      : meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshletP << 4)));
     uint  mVertCount  = (mDesc.x & 127u) + 1u;
-    uint  mPrimCount  = ((mDesc.x >> 7) & 127u) + 1u;
+    uint  mPrimCount  = ((mDescP.x >> 7) & 127u) + 1u;
     uint  vertListIdx = (mDesc.y & 65535u) | ((mDesc.x << 2) & 65536u);
-    uint  primListIdx = (mDesc.y >> 16) | ((mDesc.x << 1) & 65536u);
+    uint  primListIdx = (mDescP.y >> 16) | ((mDescP.x << 1) & 65536u);
 
     uint primSectionBase = ((meshletHdr0 << 4) & 0x1ffff0u) | 12u;
     uint vertSectionBase = primSectionBase + (idxByteBase << 2);
@@ -455,11 +469,11 @@ void main(
     if (packShift != 0u)
     {
         uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - baseMeshlet;
-        totalVerts   = packCount * mVertCount;
-        totalPrims   = packCount * mPrimCount;
-        localV       = tid - subV * mVertCount;
-        localP       = tid - subP * mPrimCount;
-        primVertBase = subP * mVertCount;
+        totalVerts   = packCount * packV;
+        totalPrims   = packCount * packP;
+        localV       = tid - subV * packV;
+        localP       = tid - subP * packP;
+        primVertBase = subP * packV;
     }
 
     uint outV = totalVerts;
@@ -482,7 +496,8 @@ void main(
     if (tid < outP)
     {
         uint3 tri = uint3(0u, 0u, 0u);
-        if (tid < totalPrims)
+        // A meshlet shorter than the pack's counts leaves its last slots empty.
+        if (tid < totalPrims && localP < mPrimCount)
         {
             uint  triWord = meshletBuf.buf.Load(safe_addr(meshletBuf.base, primSectionBase + ((localP + primListIdx) << 2)));
             uint3 idx     = uint3(triWord & 127u, (triWord >> 7) & 127u, (triWord >> 14) & 127u) + primVertBase;
@@ -495,7 +510,7 @@ void main(
     if (tid >= outV)
         return;
 
-    if (tid >= totalVerts)
+    if (tid >= totalVerts || localV >= mVertCount)
     {
         MeshVert z = (MeshVert)0;
         verts[tid] = z;
