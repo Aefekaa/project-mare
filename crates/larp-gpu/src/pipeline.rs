@@ -561,7 +561,11 @@ impl Shader {
                     );
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, false, None);
+                // Fork (otimiza/v073): the variant keeps the program's binding ABI. A replaced program
+                // translates unpromoted (`shader_cache::replacement_abi`, as `translated_slow` does), so its
+                // variant does too; an unreplaced one keeps the promoted translation.
+                let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
+                let done = translate(&self.container, true, unpromoted, None);
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
