@@ -1362,12 +1362,12 @@ fn promoted_mirror_source(list: &HostList, address: u64, len: u64) -> PromotedSo
 /// from the CPU now: the range is outside the fed heap, pieces and owned
 /// regions, and no GPU write of this list or a flight covers it
 /// (`State::promoted_constant_shadow`).
-fn title_fill_still_cpu(list: &HostList, address: u64, size: u32) -> bool {
+fn title_fill_still_cpu(address: u64, size: u32, source: impl FnOnce(u64, u64) -> PromotedSource) -> bool {
     let len = u64::from(size);
     !crate::heapfeed::holds(address, len)
         && !crate::pieces::holds(address, len)
         && !crate::regions::owned(address as usize, len as usize)
-        && promoted_mirror_source(list, address, len) == PromotedSource::Cpu
+        && source(address, len) == PromotedSource::Cpu
 }
 
 #[test]
@@ -7442,7 +7442,9 @@ impl State {
         // Fast path 2: per-list cache for upload blocks, unwritten pieces, aligned
         // on-card buffers (scoped by prepare_cbv_cache),
         // and deferred CPU scratch fills.
-        if let Some(cached) = self.cached_cbv((address, size), CbvFill::Title, || title_fill_still_cpu(list, address, size)) {
+        if let Some(cached) = self.cached_cbv((address, size), CbvFill::Title, || {
+            title_fill_still_cpu(address, size, |from, len| promoted_mirror_source(list, from, len))
+        }) {
             return Ok(cached);
         }
         // Upload block handed out by this list (if 256-byte aligned).
@@ -11501,6 +11503,29 @@ mod tests {
             assert_eq!(state.cached_srv(srv), None);
             assert_eq!(state.cached_cbv(cbv, CbvFill::Title, still_cpu), None);
             assert_eq!(promoted_source(cbv.0 as usize, cbv.1 as usize, true, no_flights), PromotedSource::Card);
+        }
+    }
+
+    #[test]
+    fn title_fill_revalidation_checks_the_unpadded_range_after_a_barrier() {
+        let mut state = State::default();
+        let bytes = [0u8; 256];
+        let address = bytes.as_ptr() as u64;
+        let range = (address, 16);
+        let base = address as usize;
+        for (same_list, offset, expected) in [(false, 16, Some(0x9100)), (false, 15, None), (true, 16, None)] {
+            state.prepare_cbv_cache((12, 4), 1, 2);
+            state.cache_cbv(range, 0x9100, Some(CbvFill::Title));
+            state.prepare_cbv_cache((12, 4), 2, 2);
+            let hit = state.cached_cbv(range, CbvFill::Title, || {
+                super::title_fill_still_cpu(address, range.1, |from, len| {
+                    promoted_source(from as usize, len as usize, same_list, |start, end| {
+                        start <= base + offset && base + offset < end
+                    })
+                })
+            });
+            assert_eq!(hit, expected);
+            assert_eq!(state.cbv_gpu_cache.contains_key(&range), expected.is_some());
         }
     }
 
