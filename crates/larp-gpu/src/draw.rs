@@ -558,6 +558,48 @@ enum CbvFill {
     Title,
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12; recycled view heap wrapper address, no title"]
+fn recycled_heap_address_invalidates_cached_tables_and_retains_new_buffers() {
+    let list = crate::host::host().unwrap().new_list().unwrap();
+    let mut heap_a = crate::descriptor::test_view_heap();
+    let heap_b = crate::descriptor::test_view_heap();
+    let mut state = Box::<State>::default();
+
+    // 1. Bind A and resolve both stride and shift tables.
+    let a_ptr: This = std::ptr::from_ref(heap_a.as_ref()).cast();
+    state.set_heaps(&[a_ptr]);
+    let old_strides_gpu = heap_a.host().unwrap().strides_gpu();
+    let old_shifts_gpu = heap_a.host().unwrap().shifts_gpu();
+    let old_strides_buf = heap_a.host().unwrap().strides_buffer().unwrap().clone();
+    let old_shifts_buf = heap_a.host().unwrap().shifts_buffer().unwrap().clone();
+    assert_eq!(state.heap_buffers(&list), old_strides_gpu);
+    assert_eq!(state.view_shifts(&list), old_shifts_gpu);
+
+    // 2. Bind B without resolving either table, then recycle A's wrapper address in place.
+    state.set_heaps(&[std::ptr::from_ref(heap_b.as_ref()).cast()]);
+    *heap_a = *crate::descriptor::test_view_heap();
+    assert_eq!(std::ptr::from_ref(heap_a.as_ref()).cast(), a_ptr);
+
+    // 3. Rebind the fresh heap at A's former wrapper address on the same list.
+    state.set_heaps(&[a_ptr]);
+    let new_strides_gpu = heap_a.host().unwrap().strides_gpu();
+    let new_shifts_gpu = heap_a.host().unwrap().shifts_gpu();
+    assert_ne!(new_strides_gpu, old_strides_gpu);
+    assert_ne!(new_shifts_gpu, old_shifts_gpu);
+    assert_eq!(state.heap_buffers(&list), new_strides_gpu);
+    assert_eq!(state.view_shifts(&list), new_shifts_gpu);
+
+    assert!(list.kept_for_test(&old_strides_buf));
+    assert!(list.kept_for_test(&old_shifts_buf));
+    assert!(list.kept_for_test(heap_a.host().unwrap().strides_buffer().unwrap()));
+    assert!(list.kept_for_test(heap_a.host().unwrap().shifts_buffer().unwrap()));
+
+    list.close();
+    list.release();
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -4241,6 +4283,11 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        // Invalidate cached heap table GPU addresses on every bind: in direct
+        // recording (`LARP_DEFER_LISTS=0`) a released title `Heap` wrapper
+        // address can be recycled on the same command list, so matching the
+        // raw wrapper pointer alone would return stale stride/shift tables.
+        self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -12979,5 +13026,20 @@ mod lasts_tests {
         built.lasts_mask = mask;
         assert_matches_owe(&built);
         assert!(built.owes(5));
+    }
+}
+
+#[cfg(test)]
+mod heap_tables_tests {
+    use super::*;
+
+    #[test]
+    fn set_heaps_clears_cached_heap_tables() {
+        let mut state = Box::<State>::default();
+        state.heaps = [0x1000, 0x2000];
+        state.heap_tables = [(7, [0x1000, 0x2000], 0xDEAD_BEEF), (7, [0x1000, 0x2000], 0xCAFE_BABE)];
+        state.set_heaps(&[]);
+        assert_eq!(state.heaps, [0, 0]);
+        assert_eq!(state.heap_tables, [(0, [0, 0], 0); 2]);
     }
 }
