@@ -251,6 +251,22 @@ fn main() -> Result<()> {
     tune_allocator();
     larp_core::logging::init();
     larp_gpu::ramfloor::keep_ram();
+    // PGO measuring builds only (RUSTFLAGS --cfg pgo_gen with -Cprofile-generate): write the
+    // profile every 30 s, so a session that ends without a clean exit still leaves one.
+    #[cfg(pgo_gen)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        let _ = std::thread::Builder::new().name("pgo-profile-writer".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                // SAFETY: provided by the LLVM profile runtime in -Cprofile-generate builds.
+                let rc = unsafe { __llvm_profile_write_file() };
+                tracing::info!("pgo: profile written rc={rc}");
+            }
+        });
+    }
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
