@@ -1063,6 +1063,7 @@ fn send(job: Job) -> bool {
         for i in 0..count {
             let (sender, jobs) = channel();
             let worker = std::thread::Builder::new().name(format!("larp-pipeline-blobs-{i}")).spawn(move || {
+                crate::ramfloor::background_thread();
                 // At the compiling workers' priority while the title is held
                 // for its pipelines, so the queue they fill is written as
                 // fast; below the title's threads in play

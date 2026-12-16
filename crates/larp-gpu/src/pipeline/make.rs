@@ -1790,6 +1790,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
     let listing = Listing::begin(&LISTING);
     set_worker_phase(&HOLD, true);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
+        crate::ramfloor::background_thread();
         let _listing = listing;
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names with a blob on
@@ -3379,6 +3380,7 @@ fn workers() -> bool {
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(move || {
                     crate::host::disable_thread_power_throttling();
+                    crate::ramfloor::background_thread();
                     // Its blobs wait for room in the writers' queue; a
                     // title thread's do not (`super::blobs::queue`).
                     super::blobs::waits_for_room();

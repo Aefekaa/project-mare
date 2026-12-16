@@ -266,9 +266,14 @@ pub(crate) fn low_ram() -> bool {
 
 // Adapted from JamesCicada's #1675. The arena and upload reserve share
 // one sample and stay lean until both commit and physical RAM recover.
+// `LARP_RAM_BANDS=narrow` lowers the bands on 16 GiB PCs (`ramfloor::pressure_bands`).
 fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
+    ram_pressure_in(previous, headroom, crate::ramfloor::pressure_bands())
+}
+
+fn ram_pressure_in(previous: bool, headroom: Option<(u64, u64)>, (enter, leave): (u64, u64)) -> bool {
     let Some((commit, physical)) = headroom else { return previous };
-    commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
+    commit.min(physical) < if previous { leave } else { enter }
 }
 
 fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]>, previous: usize) -> usize {
@@ -345,8 +350,18 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
-    let ram = ram_pressure(low_ram(), headroom);
+    let was = low_ram();
+    let ram = ram_pressure(was, headroom);
     LOW_RAM.store(ram, Ordering::Relaxed);
+    if ram != was {
+        // How often and how long the mode is on was not visible in a log.
+        tracing::info!(
+            low_ram = ram,
+            commit_mb = headroom.map(|(c, _)| c >> 20),
+            physical_mb = headroom.map(|(_, p)| p >> 20),
+            "host RAM: low-RAM mode changed (warm arena pages and upload spares follow it)"
+        );
+    }
     if ram {
         crate::pager::reclaim_kept();
     }
@@ -829,7 +844,7 @@ mod tests {
     fn repeated_upload_bursts_reuse_one_spare_unless_ram_is_critical() {
         let gib = 1 << 30;
         let allocations = |sample| {
-            let ram = ram_pressure(false, Some(sample));
+            let ram = ram_pressure_in(false, Some(sample), (2 * gib, 3 * gib));
             let limit = upload_spares(ram, Some(sample), None, UPLOAD_LIMIT);
             let mut made = 0;
             let mut spare = None;
@@ -857,15 +872,22 @@ mod tests {
     #[test]
     fn ram_pressure_requires_both_headrooms_to_recover() {
         let gib = 1 << 30;
+        let wide = (2 * gib, 3 * gib);
         for sample in [(gib, 8 * gib), (8 * gib, gib)] {
-            assert!(ram_pressure(false, Some(sample)));
+            assert!(ram_pressure_in(false, Some(sample), wide));
         }
-        assert!(!ram_pressure(false, Some((2 * gib, 2 * gib))));
-        assert!(ram_pressure(true, Some((3 * gib, 3 * gib - 1))));
-        assert!(!ram_pressure(true, Some((3 * gib, 3 * gib))));
+        assert!(!ram_pressure_in(false, Some((2 * gib, 2 * gib)), wide));
+        assert!(ram_pressure_in(true, Some((3 * gib, 3 * gib - 1)), wide));
+        assert!(!ram_pressure_in(true, Some((3 * gib, 3 * gib)), wide));
         for previous in [true, false] {
-            assert_eq!(ram_pressure(previous, None), previous);
+            assert_eq!(ram_pressure_in(previous, None, wide), previous);
         }
+        // 16 GiB PCs: on under 1 GiB, off above 1.5 GiB.
+        let narrow = (gib, gib + gib / 2);
+        assert!(!ram_pressure_in(false, Some((40 * gib, gib + gib / 2)), narrow));
+        assert!(ram_pressure_in(false, Some((40 * gib, gib - 1)), narrow));
+        assert!(ram_pressure_in(true, Some((40 * gib, gib + gib / 4)), narrow));
+        assert!(!ram_pressure_in(true, Some((40 * gib, gib + gib / 2)), narrow));
         assert_eq!(upload_spares(true, None, None, 0), 0);
         assert_eq!(upload_spares(true, None, None, 1), 1);
         assert_eq!(upload_spares(false, None, Some([0, 0, 100, 76]), 1), 0);

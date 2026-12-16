@@ -171,7 +171,10 @@ pub(crate) fn start() {
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
         match std::thread::Builder::new()
             .name("larp-driver-cache".into())
-            .spawn(move || run(schedule, adaptive))
+            .spawn(move || {
+                crate::ramfloor::background_thread();
+                run(schedule, adaptive)
+            })
         {
             Ok(handle) if adaptive => {
                 let _ = WORKER.set(handle.thread().clone());

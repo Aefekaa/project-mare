@@ -209,7 +209,10 @@ pub(crate) fn open(dir: PathBuf) {
     let Some(store) = STORE.get() else { return };
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
-        .spawn(move || match load(store, &dir) {
+        .spawn(move || match {
+            larp_gpu::ramfloor::background_thread();
+            load(store, &dir)
+        } {
             Ok(files) => {
                 store.state.store(READY, Release);
                 write(store, files);

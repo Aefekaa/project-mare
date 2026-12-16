@@ -31,6 +31,7 @@ mod pix;
 mod made;
 mod heaps;
 mod refill;
+pub mod ramfloor;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
