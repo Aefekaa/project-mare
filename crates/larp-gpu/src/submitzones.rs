@@ -27,11 +27,16 @@ pub(crate) const PLACES: usize = 29;
 pub(crate) const NONE: u8 = 255;
 /// The thread's place was not followed when this was entered.
 const UNTRACKED: u8 = 254;
-/// Nanoseconds spent in each place since the last [`report`].
-static SPENT_NS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+/// Nanoseconds spent in each published place ([`published`]: a place, or
+/// a wait or host call inside one) since the last [`report`].
+static SPENT_NS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
 
 thread_local! {
-    static NOW: Cell<(u8, Option<Instant>)> = const { Cell::new((NONE, None)) };
+    /// The place this thread is in, as entered and as published, since when.
+    static NOW: Cell<(u8, u8, Option<Instant>)> = const { Cell::new((NONE, NONE, None)) };
+    /// Submissions this thread is inside: a stage ([`to`]) is followed only
+    /// inside one (outside, nothing would end it).
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
     /// The last place entered that is not a wait or host call.
     static OUTER: Cell<u8> = const { Cell::new(NONE) };
 }
@@ -78,15 +83,16 @@ pub(crate) fn name(place: u8) -> &'static str {
 /// place; the one it was in comes back.
 fn switch(next: u8) -> u8 {
     NOW.with(|c| {
-        let (was, since) = c.get();
+        let (was, code, since) = c.get();
         let now = Instant::now();
         if let Some(since) = since
-            && (was as usize) < PLACES
+            && code != NONE
         {
-            SPENT_NS[was as usize].fetch_add(now.duration_since(since).as_nanos() as u64, Relaxed);
+            SPENT_NS[code as usize & 127].fetch_add(now.duration_since(since).as_nanos() as u64, Relaxed);
         }
-        c.set((next, Some(now)));
-        crate::cpusampler::place_is(published(next));
+        let next_code = published(next);
+        c.set((next, next_code, Some(now)));
+        crate::cpusampler::place_is(next_code);
         was
     })
 }
@@ -112,7 +118,7 @@ pub(crate) fn report(frames: f64) -> Option<String> {
         let ms = spent.swap(0, Relaxed) as f64 / 1e6 / frames;
         if ms >= 0.05 {
             use std::fmt::Write as _;
-            let _ = write!(line, "{}{} {ms:.2}", if line.is_empty() { "" } else { ", " }, name(i as u8));
+            let _ = write!(line, "{}{} {ms:.2}", if line.is_empty() { "" } else { ", " }, published_name(i as u8));
         }
     }
     Some(line)
@@ -233,33 +239,42 @@ pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
     back: u8,
+    /// A submission's ([`submission`]): [`DEPTH`] goes down at its end.
+    submission: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     let back = track(place as u8);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, back };
+        return Opened { zone: None, outer: None, back, submission: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer, back }
+    Opened { zone: Some(zone), outer, back, submission: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
     let back = track(Place::Lock as u8);
+    let submission = back != UNTRACKED;
+    if submission {
+        DEPTH.with(|d| d.set(d.get() + 1));
+    }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, back };
+        return Opened { zone: None, outer: None, back, submission };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer, back }
+    Opened { zone: Some(zone), outer, back, submission }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
         back(self.back);
+        if self.submission {
+            DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -274,7 +289,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
-    if TRACK.load(Relaxed) {
+    if TRACK.load(Relaxed) && DEPTH.with(Cell::get) > 0 {
         switch(place as u8);
     }
     if !larp_tracy::ON {
@@ -321,4 +336,48 @@ impl Drop for Within {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One test only: [`TRACK`] and [`SPENT_NS`] are the process's.
+    #[test]
+    fn places_are_timed_inside_submissions_only() {
+        TRACK.store(true, Relaxed);
+        let _ = report(1.0);
+        // A stage outside a submission is not followed: nothing would end it.
+        to(Place::SmallSend);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            let _s = submission();
+            to(Place::Steps);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            {
+                let _h = within(Kind::Host);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        {
+            let _p = enter(Place::Present);
+            let _h = within(Kind::Host);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let line = report(1.0).unwrap();
+        TRACK.store(false, Relaxed);
+        let ms = |name: &str| -> f64 {
+            line.split(", ")
+                .find_map(|p| p.strip_prefix(&format!("{name} ")))
+                .map_or(0.0, |v| v.parse().unwrap())
+        };
+        assert!(ms("small_send") == 0.0, "{line}");
+        assert!((38.0..80.0).contains(&ms("steps")), "{line}");
+        assert!((28.0..70.0).contains(&ms("steps+host_call")), "{line}");
+        assert!((18.0..60.0).contains(&ms("present+host_call")), "{line}");
+        assert!(ms("present") < 5.0, "{line}");
+        assert!(!line.contains("-+host_call") && !line.contains("small_send"), "{line}");
+    }
 }

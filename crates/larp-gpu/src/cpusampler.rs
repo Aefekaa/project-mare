@@ -35,7 +35,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPTHREAD,
     THREADENTRY32, Thread32First, Thread32Next,
 };
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
     SetThreadPriority, SuspendThread, THREAD_GET_CONTEXT, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
@@ -138,10 +140,12 @@ pub fn start() {
         out.display(),
         WRITE_EVERY.as_secs()
     );
-    let _ = std::thread::Builder::new().name("larp-cpu-sampler".into()).spawn(move || run(&out));
+    static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let _ = std::thread::Builder::new().name("larp-cpu-sampler".into()).spawn(move || run(&out, &NEVER));
 }
 
-fn run(out: &std::path::Path) {
+/// Samples until `stop`, writing `out` every [`WRITE_EVERY`] and at the end.
+fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
     // SAFETY: plain calls on this thread.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     // SAFETY: plain call.
@@ -159,7 +163,7 @@ fn run(out: &std::path::Path) {
     let started = Instant::now();
     let mut refreshed = Instant::now() - REFRESH_EVERY;
     let mut written = Instant::now();
-    loop {
+    while !stop.load(Relaxed) {
         std::thread::sleep(TICK);
         stats.ticks += 1;
         if refreshed.elapsed() >= REFRESH_EVERY {
@@ -223,6 +227,9 @@ fn run(out: &std::path::Path) {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
             written = Instant::now();
         }
+    }
+    if let Err(e) = write(out, &counts, &names, &stats, started.elapsed()) {
+        tracing::warn!("cpu sampler: could not write {}: {e}", out.display());
     }
 }
 
@@ -605,6 +612,9 @@ unsafe fn take(h: HANDLE, walker: &mut Walker, stack: &mut [u8], frames: &mut [u
         // SAFETY: a query of this process's memory.
         if unsafe { VirtualQuery(rsp as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0
             && mbi.State == MEM_COMMIT
+            // A guard page read would lose its guard (the thread's stack
+            // could not grow any more); memory that cannot be read is left.
+            && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
         {
             let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
             let want = (end.saturating_sub(rsp) as usize).min(stack.len());
@@ -901,5 +911,131 @@ mod tests {
         assert_eq!(published_name(22 | 3 << 5), "present+host_call");
         assert!(submitting(12) && submitting(12 | 3 << 5) && submitting(0));
         assert!(!submitting(22 | 3 << 5) && !submitting(31 | 3 << 5) && !submitting(crate::submitzones::NONE));
+    }
+
+    /// The whole sampler for a minute over threads doing what the title's
+    /// and ours do: born and ended all the time, asleep and waiting, in
+    /// the heap and in files, deep in calls, unwinding a panic, loading and
+    /// dropping a library. `cargo test -- --ignored sampler_survives`.
+    #[test]
+    #[ignore = "a minute long"]
+    fn sampler_survives_a_busy_process() {
+        use std::sync::{Arc, Condvar, Mutex};
+        static STOP: AtomicBool = AtomicBool::new(false);
+        static SAMPLER: AtomicBool = AtomicBool::new(false);
+        let dir = std::env::temp_dir().join(format!("larp-cpu-sampler-stress-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("cpu-samples.txt");
+        let sampler = {
+            let out = out.clone();
+            std::thread::Builder::new().name("larp-cpu-sampler".into()).spawn(move || run(&out, &SAMPLER)).unwrap()
+        };
+        let mut work = Vec::new();
+        // Born and ended all the time.
+        work.push(std::thread::spawn(|| {
+            while !STOP.load(Ordering::Relaxed) {
+                let t: Vec<_> = (0..8)
+                    .map(|i| std::thread::Builder::new().name(format!("short-{i}")).spawn(move || (0..2000u64).sum::<u64>()).unwrap())
+                    .collect();
+                t.into_iter().for_each(|t| drop(t.join()));
+            }
+        }));
+        // Asleep and waiting on a condition.
+        let pair = Arc::new((Mutex::new(0u64), Condvar::new()));
+        for i in 0..4 {
+            let pair = pair.clone();
+            work.push(std::thread::spawn(move || {
+                while !STOP.load(Ordering::Relaxed) {
+                    let (m, c) = &*pair;
+                    let g = m.lock().unwrap();
+                    let _g = c.wait_timeout(g, Duration::from_millis(1 + i)).unwrap();
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            }));
+        }
+        work.push({
+            let pair = pair.clone();
+            std::thread::spawn(move || {
+                while !STOP.load(Ordering::Relaxed) {
+                    *pair.0.lock().unwrap() += 1;
+                    pair.1.notify_all();
+                    std::thread::yield_now();
+                }
+            })
+        });
+        // In the heap and in files.
+        for i in 0..3 {
+            let dir = dir.clone();
+            work.push(std::thread::spawn(move || {
+                let path = dir.join(format!("f{i}"));
+                let mut n = 0u64;
+                while !STOP.load(Ordering::Relaxed) {
+                    let v: Vec<Vec<u8>> = (0..64).map(|k| vec![k as u8; 1 + (n as usize * 37 + k) % 70_000]).collect();
+                    n += v.iter().map(|x| x.len() as u64).sum::<u64>() % 7;
+                    std::fs::write(&path, &v[(n % 64) as usize]).unwrap();
+                    let _ = std::fs::read(&path).unwrap();
+                }
+            }));
+        }
+        // Deep in calls, with big frames.
+        #[inline(never)]
+        fn deep(n: u32) -> u64 {
+            let mut a = [0u64; 64];
+            a[(n % 64) as usize] = u64::from(n);
+            std::hint::black_box(&mut a);
+            if n == 0 { a.iter().sum() } else { deep(n - 1).wrapping_add(a[3]) }
+        }
+        for _ in 0..2 {
+            work.push(std::thread::spawn(|| {
+                while !STOP.load(Ordering::Relaxed) {
+                    std::hint::black_box(deep(400));
+                }
+            }));
+        }
+        // Unwinding panics.
+        work.push(std::thread::spawn(|| {
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            while !STOP.load(Ordering::Relaxed) {
+                let _ = std::panic::catch_unwind(|| {
+                    if std::hint::black_box(true) {
+                        panic!("on purpose");
+                    }
+                });
+            }
+            std::panic::set_hook(hook);
+        }));
+        // Loading and dropping libraries between the sampler's image lists.
+        work.push(std::thread::spawn(|| {
+            use windows_sys::Win32::{Foundation::FreeLibrary, System::LibraryLoader::LoadLibraryW};
+            let names: Vec<Vec<u16>> =
+                ["winmm.dll", "dbghelp.dll", "version.dll"].iter().map(|n| n.encode_utf16().chain([0]).collect()).collect();
+            while !STOP.load(Ordering::Relaxed) {
+                for n in &names {
+                    // SAFETY: system libraries, loaded and freed again.
+                    unsafe {
+                        let h = LoadLibraryW(n.as_ptr());
+                        if !h.is_null() {
+                            FreeLibrary(h);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }));
+        std::thread::sleep(Duration::from_secs(65));
+        STOP.store(true, Ordering::SeqCst);
+        work.into_iter().for_each(|t| t.join().unwrap());
+        SAMPLER.store(true, Ordering::SeqCst);
+        sampler.join().unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let head = text.lines().next().unwrap();
+        eprintln!("{head}");
+        let field = |k: &str| -> u64 { head.split(&format!("{k}=")).nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
+        assert!(field("samples") > 10_000, "{head}");
+        assert!(field("failed") * 100 < field("samples"), "{head}");
+        // The deep calls were walked many frames up.
+        assert!(text.lines().any(|l| l.split('\t').nth(5).is_some_and(|s| s.split(' ').count() >= 30)), "no deep stack");
     }
 }
