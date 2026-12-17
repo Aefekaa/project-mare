@@ -511,6 +511,7 @@ const SUMMARY_FRAMES: u64 = 900;
 /// (LarpCity PR #5691.)
 fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, interval: BudgetWindow) {
     let mb = |b: u64| b >> 20;
+    tracing::info!("card memory census: heaps of ours: {}; {}", crate::heaps::census(), crate::shadow::census());
     let (heaps, taken) = crate::texheap::blocks()
         .zip(crate::texheap::bytes())
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));

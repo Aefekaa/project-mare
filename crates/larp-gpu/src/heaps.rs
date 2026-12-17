@@ -1244,6 +1244,32 @@ fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
     }
 }
 
+/// For the card memory census (`crate::cardmem`): per card kind, the heaps
+/// held and their bytes, the bytes free in them, the heaps wholly free, those
+/// under a quarter used, and the largest free piece.
+pub(crate) fn census() -> String {
+    let pools = pools();
+    CARD_KINDS
+        .iter()
+        .map(|&kind| {
+            let heaps: Vec<&Heap> = pools[kind as usize].heaps.iter().flatten().collect();
+            let size: u64 = heaps.iter().map(|h| h.size).sum();
+            let free: u64 = heaps.iter().map(|h| h.free_bytes).sum();
+            let empty = heaps.iter().filter(|h| h.empty()).count();
+            let sparse = heaps.iter().filter(|h| !h.empty() && h.free_bytes * 4 > h.size * 3).count();
+            let largest = heaps.iter().flat_map(|h| h.free.values()).copied().max().unwrap_or(0);
+            format!(
+                "{kind:?} {} heaps {} MB, {} MB free, {empty} empty, {sparse} under a quarter used, largest free piece {} KB",
+                heaps.len(),
+                size >> 20,
+                free >> 20,
+                largest >> 10
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {

@@ -272,6 +272,28 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
+/// For the card memory census (`crate::cardmem`): the copies alive by kind
+/// and the bytes of their buffers.
+pub(crate) fn census() -> String {
+    let mb = |a: &AtomicU64| a.load(Ordering::Relaxed) >> 20;
+    let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    format!(
+        "copies alive {} ({} MB of title memory); of memory the GPU owns {} ({} MB on the card, {} windows); of \
+         taken buffers {} ({} MB); of buffer objects {} ({} MB); copies' card sides {} MB, their before twins {} MB",
+        n(&LIVE[0]),
+        mb(&LIVE[1]),
+        n(&OWNED_LIVE[0]),
+        mb(&OWNED_LIVE[1]),
+        n(&OWNED_LIVE[2]),
+        n(&TAKEN_LIVE[0]),
+        mb(&TAKEN_LIVE[1]),
+        n(&UPLOADED_LIVE[0]),
+        mb(&UPLOADED_LIVE[1]),
+        mb(&CARD_BYTES[0]),
+        mb(&CARD_BYTES[1]),
+    )
+}
+
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
