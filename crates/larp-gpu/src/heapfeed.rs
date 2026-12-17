@@ -902,6 +902,15 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// showed whole when the card buffer was made and which stays reserved for
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
+/// Gaps between small writes bridged at a send: read from title memory to
+/// make one copy of the writes around them (`LARP_HEAP_GAP`), count, bytes.
+static GAP_READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn gap_read(len: usize) {
+    GAP_READS[0].fetch_add(1, Ordering::Relaxed);
+    GAP_READS[1].fetch_add(len as u64, Ordering::Relaxed);
+}
+
 fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
@@ -1043,6 +1052,7 @@ impl Feed {
                         let dst_off = (cursor - block.start) as usize;
                         // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                         // written sequentially left-to-right.
+                        gap_read(gap_len);
                         take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
                     }
                     let dst_off = (w.at - block.start) as usize;
@@ -1056,7 +1066,8 @@ impl Feed {
                 }
             } else {
                 assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
-                    take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
+                    gap_read(dst.len());
+                take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
                 });
                 // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                 // written sequentially in one burst.
@@ -1571,7 +1582,8 @@ fn flush_sharded_batch(
                     let dst_off = (cursor - block.start) as usize;
                     // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                     // written sequentially left-to-right.
-                    take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                    gap_read(gap_len);
+                        take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
                 }
                 let dst_off = (w.at - block.start) as usize;
                 let len = usize::from(w.len);
@@ -1585,6 +1597,7 @@ fn flush_sharded_batch(
             }
         } else {
             let (seq, bytes) = sequence.overlap_bytes(block, group, scratches, block_buf, |gap_at, dst| {
+                gap_read(dst.len());
                 take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
             });
             block_seq = seq;
@@ -3405,7 +3418,7 @@ pub(crate) fn line(frames: f64) {
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
          the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
-         title memory that faulted {:.2}",
+         title memory that faulted {:.2}; gaps between small writes read to bridge them {:.1} ({:.2} MB)",
         w.0,
         w.1,
         f.0,
@@ -3430,6 +3443,8 @@ pub(crate) fn line(frames: f64) {
         mb(c[DROPPED + 1]),
         n(c[HELD_US]),
         n(c[FAULTED]),
+        n(GAP_READS[0].swap(0, Ordering::Relaxed)),
+        mb(GAP_READS[1].swap(0, Ordering::Relaxed)),
     );
     // At info with LARP_MEM_LOG (the meter's sessions): how much the title's writes move.
     if crate::hostmem::mem_log_enabled() {
