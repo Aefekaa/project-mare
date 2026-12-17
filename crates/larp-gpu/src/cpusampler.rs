@@ -540,4 +540,74 @@ mod tests {
         assert!(hits > 100, "the leaf was seen {hits} times of 200");
         assert!(deep > hits * 9 / 10, "the caller was found in {deep} of {hits}");
     }
+
+    #[test]
+    fn a_place_is_seen_by_thread_id_and_cleared_when_the_thread_ends() {
+        static TID: AtomicU32 = AtomicU32::new(0);
+        static GO: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(|| {
+            // SAFETY: plain call.
+            TID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+            place_is(6);
+            while !GO.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+        });
+        while TID.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let tid = TID.load(Ordering::SeqCst);
+        let slot = SLOT_TID.iter().position(|t| t.load(Ordering::SeqCst) == tid).expect("a slot for the thread");
+        assert_eq!(SLOT_PLACE[slot].load(Ordering::SeqCst), 6);
+        GO.store(true, Ordering::SeqCst);
+        t.join().unwrap();
+        assert!(SLOT_TID.iter().all(|t| t.load(Ordering::SeqCst) != tid), "the slot is given back");
+    }
+
+    #[test]
+    fn this_process_threads_are_opened_with_their_names() {
+        static GO: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::Builder::new()
+            .name("probe-thread-7".into())
+            .spawn(|| {
+                while !GO.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+            .unwrap();
+        // SAFETY: plain call.
+        let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+        let (mut threads, mut names, mut ids) = (Vec::new(), Vec::new(), HashMap::new());
+        refresh(pid, me, &mut threads, &mut names, &mut ids);
+        GO.store(true, Ordering::SeqCst);
+        t.join().unwrap();
+        assert!(threads.len() >= 2, "{} threads", threads.len());
+        assert!(names.iter().any(|n| n == "probe-thread"), "{names:?}");
+        for t in threads {
+            // SAFETY: ours.
+            unsafe { CloseHandle(t.handle) };
+        }
+    }
+
+    #[test]
+    fn the_file_is_written_as_the_reader_reads_it() {
+        let dir = std::env::temp_dir().join(format!("larp-cpu-sampler-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("cpu-samples.txt");
+        let mut counts: HashMap<Key, Count> = HashMap::new();
+        counts.insert((0, 6, true, vec![1, 0xa, 0xff].into()), Count { samples: 3, cycles: 7 });
+        counts.insert((1, crate::submitzones::NONE, false, vec![2].into()), Count { samples: 1, cycles: 0 });
+        let names = vec!["worker".to_owned(), "other".to_owned()];
+        let stats = Stats { ticks: 10, preparing_ticks: 4, samples: 4, failed: 0, lost: 0 };
+        write(&out, &counts, &names, &stats, Duration::from_secs(5)).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut lines = text.lines();
+        let head = lines.next().unwrap();
+        assert!(head.starts_with("# larp cpu sampler: tick_ms=4 ticks=10 preparing_ticks=4 samples=4"), "{head}");
+        assert!(text.lines().any(|l| l.starts_with("module ") && l.split(' ').count() >= 4), "{text}");
+        assert!(text.lines().any(|l| l == "3\t7\tworker\tsteps\t1\t1 a ff"), "{text}");
+        assert!(text.lines().any(|l| l == "1\t0\tother\t-\t0\t2"), "{text}");
+    }
 }
