@@ -23,6 +23,7 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod bgwork;
 mod barriers;
 mod byteviews;
 mod cullfirst;

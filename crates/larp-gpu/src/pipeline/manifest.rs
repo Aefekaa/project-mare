@@ -156,6 +156,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
     "LARP_MEM_LOG",
+    "LARP_BG_SHADERS",
+    "LARP_BG_SHADERS_AFTER",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
     "LARP_MOUSE_RAW_THREAD",
