@@ -15850,7 +15850,7 @@ impl Meter {
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
         if let Some(host) = host() {
-            crate::bgwork::second(&host.device, draws);
+            crate::bgwork::second(&host.device, draws, elapsed.as_millis() as u64);
         }
         crate::heaps::second();
         crate::heapfeed::line(frames);
