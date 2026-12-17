@@ -251,6 +251,7 @@ fn main() -> Result<()> {
     tune_allocator();
     larp_core::logging::init();
     larp_gpu::ramfloor::keep_ram();
+    larp_gpu::cpusampler::start();
     // PGO measuring builds only (RUSTFLAGS --cfg pgo_gen with -Cprofile-generate): write the
     // profile every 30 s, so a session that ends without a clean exit still leaves one.
     #[cfg(pgo_gen)]

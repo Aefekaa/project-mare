@@ -32,6 +32,7 @@ mod made;
 mod heaps;
 mod refill;
 pub mod ramfloor;
+pub mod cpusampler;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
