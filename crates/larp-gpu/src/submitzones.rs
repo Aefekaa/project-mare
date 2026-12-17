@@ -12,8 +12,82 @@
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 use larp_tracy::Zone;
+
+/// Whether the places are timed without the profiler (the CPU sampler,
+/// `LARP_CPU_SAMPLER`): wall time per place on the frame line, and the
+/// place each thread is in for the sampler ([`crate::cpusampler`]).
+pub(crate) static TRACK: AtomicBool = AtomicBool::new(false);
+/// The places, then the waits of [`Kind`]: `Place as u8`, 26 + `Kind as u8`.
+pub(crate) const PLACES: usize = 29;
+/// No place.
+pub(crate) const NONE: u8 = 255;
+/// The thread's place was not followed when this was entered.
+const UNTRACKED: u8 = 254;
+/// Nanoseconds spent in each place since the last [`report`].
+static SPENT_NS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+thread_local! {
+    static NOW: Cell<(u8, Option<Instant>)> = const { Cell::new((NONE, None)) };
+}
+
+/// A short name of a place number.
+pub(crate) fn name(place: u8) -> &'static str {
+    const NAMES: [&str; PLACES] = [
+        "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush", "snapshots",
+        "pieces_send", "texture_send", "small_send", "card_before", "execute", "after", "sync", "queue", "join",
+        "most", "land", "release", "present", "signal", "wait", "frame_wait", "wait_landings", "wait_lock",
+        "host_call",
+    ];
+    NAMES.get(place as usize).copied().unwrap_or("-")
+}
+
+/// The time of the place this thread is in is ended and `next` made its
+/// place; the one it was in comes back.
+fn switch(next: u8) -> u8 {
+    NOW.with(|c| {
+        let (was, since) = c.get();
+        let now = Instant::now();
+        if let Some(since) = since
+            && (was as usize) < PLACES
+        {
+            SPENT_NS[was as usize].fetch_add(now.duration_since(since).as_nanos() as u64, Relaxed);
+        }
+        c.set((next, Some(now)));
+        crate::cpusampler::place_is(next);
+        was
+    })
+}
+
+fn track(next: u8) -> u8 {
+    if TRACK.load(Relaxed) { switch(next) } else { UNTRACKED }
+}
+
+fn back(to: u8) {
+    if to != UNTRACKED {
+        switch(to);
+    }
+}
+
+/// The wall time of each place since the last call, per frame, as a line
+/// (places under 0.05 ms per frame left out); `None` when not timed.
+pub(crate) fn report(frames: f64) -> Option<String> {
+    if !TRACK.load(Relaxed) || frames <= 0.0 {
+        return None;
+    }
+    let mut line = String::new();
+    for (i, spent) in SPENT_NS.iter().enumerate() {
+        let ms = spent.swap(0, Relaxed) as f64 / 1e6 / frames;
+        if ms >= 0.05 {
+            use std::fmt::Write as _;
+            let _ = write!(line, "{}{} {ms:.2}", if line.is_empty() { "" } else { ", " }, name(i as u8));
+        }
+    }
+    Some(line)
+}
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
@@ -129,30 +203,34 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    back: u8,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let back = track(place as u8);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, back };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, back }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let back = track(Place::Lock as u8);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, back };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, back }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        back(self.back);
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +245,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if TRACK.load(Relaxed) {
+        switch(place as u8);
+    }
     if !larp_tracy::ON {
         return;
     }
@@ -176,7 +257,12 @@ pub(crate) fn to(place: Place) {
 }
 
 /// A wait or host call, a zone until it goes.
-pub(crate) fn within(kind: Kind) -> Zone {
+pub(crate) fn within(kind: Kind) -> Within {
+    let back = track(26 + kind as u8);
+    Within { _zone: zone_of(kind), back }
+}
+
+fn zone_of(kind: Kind) -> Zone {
     use larp_tracy::location as at;
     if !larp_tracy::connected() {
         return Zone::off();
@@ -186,6 +272,20 @@ pub(crate) fn within(kind: Kind) -> Zone {
         Kind::Lock => at!("wait: the submission lock"),
         Kind::Host => at!("host call"),
     })
+}
+
+/// A wait or host call ([`within`]): its zone, and its time on the place
+/// line until it goes.
+#[must_use]
+pub(crate) struct Within {
+    _zone: Zone,
+    back: u8,
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        back(self.back);
+    }
 }
 
 /// `f`, a host call of the layer's own ([`Kind::Host`]).
