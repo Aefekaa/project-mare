@@ -145,6 +145,21 @@ pub fn start() {
 }
 
 /// Samples until `stop`, writing `out` every [`WRITE_EVERY`] and at the end.
+/// One log line: the cores each thread name kept busy since the last one
+/// (its threads' cycles over the time-stamp counter's ticks in the window).
+fn window_line(window: &HashMap<u32, u64>, names: &[String], ticks: u64, took: Duration) {
+    if ticks == 0 || took.is_zero() {
+        return;
+    }
+    let mut by: Vec<(u64, &str)> =
+        window.iter().map(|(&n, &c)| (c, names.get(n as usize).map_or("?", String::as_str))).collect();
+    by.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let cores = |c: u64| c as f64 / ticks as f64;
+    let all: f64 = by.iter().map(|&(c, _)| cores(c)).sum();
+    let top = by.iter().take(12).map(|&(c, n)| format!("{n} {:.2}", cores(c))).collect::<Vec<_>>().join(", ");
+    tracing::info!("cpu sampler: cores busy over the last {:.0} s: {all:.2} in all; {top}", took.as_secs_f64());
+}
+
 fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
     // SAFETY: plain calls on this thread.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
@@ -163,6 +178,11 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
     let started = Instant::now();
     let mut refreshed = Instant::now() - REFRESH_EVERY;
     let mut written = Instant::now();
+    // Cycles each thread name ran since the last line (`window_line`).
+    let mut window: HashMap<u32, u64> = HashMap::new();
+    // SAFETY: a plain instruction.
+    let mut window_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let mut window_at = Instant::now();
     while !stop.load(Relaxed) {
         std::thread::sleep(TICK);
         stats.ticks += 1;
@@ -191,6 +211,9 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
             }
             let ran = now.wrapping_sub(t.cycles);
             t.cycles = now;
+            if ran < 1 << 40 {
+                *window.entry(t.name).or_default() += ran;
+            }
             let place = places.iter().find(|&&(tid, _)| tid == t.tid).map_or(crate::submitzones::NONE, |&(_, p)| p);
             if ran == 0 && place == crate::submitzones::NONE {
                 continue;
@@ -220,6 +243,11 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
             // The writing at a lower priority than the title's threads.
             // SAFETY: plain calls on this thread.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            // SAFETY: a plain instruction.
+            let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            window_line(&window, &names, tsc.wrapping_sub(window_tsc), window_at.elapsed());
+            window.clear();
+            (window_tsc, window_at) = (tsc, Instant::now());
             if let Err(e) = write(out, &counts, &names, &stats, started.elapsed()) {
                 tracing::warn!("cpu sampler: could not write {}: {e}", out.display());
             }
