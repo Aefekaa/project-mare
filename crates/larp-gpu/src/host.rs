@@ -1529,6 +1529,15 @@ fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
+    // At info with LARP_MEM_LOG (the meter's sessions): whether a stretch was the card's or the processor's.
+    if crate::hostmem::mem_log_enabled() {
+        tracing::info!(
+            "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {busy:.0}% busy), {behind:.1} ms \
+             of that while the submitting thread was working; the submitting thread stood waiting for the card {stood:.1} ms; \
+             both queues busy {both:.1} ms; graphics waiting for compute {graphics:.1} ms, compute for graphics {compute:.1} ms"
+        );
+        return busy;
+    }
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
