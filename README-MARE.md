@@ -7,6 +7,8 @@ runtime, never to the game.
 
 This package contains no game files. You need your own dump of the game.
 
+Download: the `Mare-074x-12.zip` asset of the release `mare-074x-12` on this repository.
+
 License: GPL-3.0, as VODKA (see `LICENSE` and `licenses/`). Changed from VODKA
 v0.7.3 by Project Maré, December 2026. Source: the `mare` branch (commit
 `9ce186c95ac11a069a95a761d838d006c41b24e8`), on top of the VODKA tag `v0.7.3`.
