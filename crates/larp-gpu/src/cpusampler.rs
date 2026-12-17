@@ -62,6 +62,8 @@ const MOST_FRAMES: usize = 40;
 const WHOLE_ENTRIES: usize = 100_000;
 const SHORT_FRAMES: usize = 6;
 const MOST_ENTRIES: usize = 160_000;
+/// Entries past [`MOST_ENTRIES`] for samples of a long submission.
+const LONG_EXTRA: usize = 20_000;
 
 /// The place of each thread that entered one ([`place_is`]), by thread id.
 const SLOTS: usize = 256;
@@ -74,6 +76,9 @@ impl Slot {
     fn claim() -> Self {
         // SAFETY: plain call.
         let tid = unsafe { GetCurrentThreadId() };
+        // A slot of a thread gone with this id (its slot not given back):
+        // its place would be read as this thread's.
+        forget_slots_of(tid);
         for (i, t) in SLOT_TID.iter().enumerate() {
             if t.compare_exchange(0, tid, Relaxed, Relaxed).is_ok() {
                 return Slot(i);
@@ -94,6 +99,24 @@ impl Drop for Slot {
 
 thread_local! {
     static MY_SLOT: Slot = Slot::claim();
+}
+
+/// Slots found still held by a thread that was gone (its slot not given
+/// back at its end): counted on the file's first line, `stale_slots=`.
+static STALE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The slots held under thread id `tid` given back: its thread is gone
+/// (Windows gives the id to a later thread, which would be read in the
+/// gone thread's last place).
+fn forget_slots_of(tid: u32) {
+    for (t, p) in SLOT_TID.iter().zip(&SLOT_PLACE) {
+        if t.load(Relaxed) == tid {
+            p.store(crate::submitzones::NONE, Relaxed);
+            if t.compare_exchange(tid, 0, Relaxed, Relaxed).is_ok() {
+                STALE_SLOTS.fetch_add(1, Relaxed);
+            }
+        }
+    }
 }
 
 /// This thread is now in `place` ([`crate::submitzones`]).
@@ -249,9 +272,15 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
                 continue;
             };
             stats.samples += 1;
-            let whole = counts.len() < WHOLE_ENTRIES;
+            // A thread inside a submission keeps its whole stack up to the
+            // most entries (what its preparing is made of is read by the
+            // stack), and one of a long submission past them (the hitches'
+            // samples come late in a session).
+            let in_submit = crate::submitzones::submitting(place);
+            let whole = counts.len() < WHOLE_ENTRIES || (in_submit && counts.len() < MOST_ENTRIES);
             let key: Key = (t.name, place, preparing, frames[..if whole { n } else { n.min(SHORT_FRAMES) }].into());
-            let entry = if counts.len() < MOST_ENTRIES {
+            let room = counts.len() < MOST_ENTRIES || (in_submit && preparing == 2 && counts.len() < MOST_ENTRIES + LONG_EXTRA);
+            let entry = if room {
                 Some(counts.entry(key).or_default())
             } else {
                 counts.get_mut(&key)
@@ -321,6 +350,8 @@ fn refresh(pid: u32, me: u32, threads: &mut Vec<Watched>, names: &mut Vec<String
     threads.retain(|t| {
         let keep = seen.contains(&t.tid);
         if !keep {
+            // Before its handle goes (its id is kept while one is open).
+            forget_slots_of(t.tid);
             // SAFETY: ours.
             unsafe { CloseHandle(t.handle) };
         }
@@ -716,7 +747,7 @@ fn write(
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
     writeln!(
         f,
-        "# larp cpu sampler: tick_ms={} ticks={} preparing_ticks={} samples={} failed={} lost={} distinct={} seconds={:.0} long_submit_ticks={} long_submit_ms={}",
+        "# larp cpu sampler: tick_ms={} ticks={} preparing_ticks={} samples={} failed={} lost={} distinct={} seconds={:.0} long_submit_ticks={} long_submit_ms={} stale_slots={}",
         TICK.as_millis(),
         stats.ticks,
         stats.preparing_ticks,
@@ -726,7 +757,8 @@ fn write(
         counts.len(),
         elapsed.as_secs_f64(),
         stats.long_submit_ticks,
-        LONG_SUBMIT_MS
+        LONG_SUBMIT_MS,
+        STALE_SLOTS.load(Relaxed)
     )?;
     // SAFETY: plain calls; a snapshot of ours.
     unsafe {
@@ -1095,5 +1127,21 @@ mod tests {
         assert!(field("failed") * 100 < field("samples"), "{head}");
         // The deep calls were walked many frames up.
         assert!(text.lines().any(|l| l.split('\t').nth(5).is_some_and(|s| s.split(' ').count() >= 30)), "no deep stack");
+    }
+
+    #[test]
+    fn a_gone_threads_slot_is_given_back() {
+        // An id no thread has: a slot left behind by a thread gone.
+        let gone = 0xFFFF_FFF0u32;
+        let i = SLOT_TID
+            .iter()
+            .position(|t| t.compare_exchange(0, gone, Relaxed, Relaxed).is_ok())
+            .expect("a free slot");
+        SLOT_PLACE[i].store(12, Relaxed);
+        let before = STALE_SLOTS.load(Relaxed);
+        forget_slots_of(gone);
+        assert_eq!(SLOT_TID[i].load(Relaxed), 0);
+        assert_eq!(SLOT_PLACE[i].load(Relaxed), crate::submitzones::NONE);
+        assert!(STALE_SLOTS.load(Relaxed) > before);
     }
 }
