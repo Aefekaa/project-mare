@@ -15854,6 +15854,9 @@ impl Meter {
         if let Some(host) = host() {
             crate::bgwork::second(&host.device, draws, elapsed.as_millis() as u64);
         }
+        if crate::hostmem::mem_log_enabled() {
+            crate::bufobj::meter_line(frames);
+        }
         crate::heaps::second();
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);

@@ -278,17 +278,20 @@ pub(crate) fn census() -> String {
     let mb = |a: &AtomicU64| a.load(Ordering::Relaxed) >> 20;
     let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
     format!(
-        "copies alive {} ({} MB of title memory); of memory the GPU owns {} ({} MB on the card, {} windows); of \
-         taken buffers {} ({} MB); of buffer objects {} ({} MB); copies' card sides {} MB, their before twins {} MB",
+        "copies alive {} ({} MB of title memory); of memory the GPU owns {} ({} MB on the card for {} MB asked, {} \
+         windows); of taken buffers {} ({} MB); of buffer objects {} ({} MB on the card for {} MB asked); copies' card \
+         sides {} MB, their before twins {} MB",
         n(&LIVE[0]),
         mb(&LIVE[1]),
         n(&OWNED_LIVE[0]),
         mb(&OWNED_LIVE[1]),
+        mb(&RAW_LIVE[1]),
         n(&OWNED_LIVE[2]),
         n(&TAKEN_LIVE[0]),
         mb(&TAKEN_LIVE[1]),
         n(&UPLOADED_LIVE[0]),
         mb(&UPLOADED_LIVE[1]),
+        mb(&RAW_LIVE[0]),
         mb(&CARD_BYTES[0]),
         mb(&CARD_BYTES[1]),
     )
@@ -1888,6 +1891,11 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 /// snapshot still holds) and the bytes of title memory they copy.
 pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// For the census: the bytes of title memory under the buffer objects'
+/// copies and under the other copies of memory the GPU owns, as asked (not
+/// rounded to the 64 KiB each copy takes on the card).
+static RAW_LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Of them, copies of memory the GPU owns ([`Shadow::owned`]): how many,
 /// their buffers' bytes in the card's memory, and how many are windows
 /// outside buffers.
@@ -1960,11 +1968,13 @@ impl Drop for Shadow {
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            RAW_LIVE[0].fetch_sub(self.len, Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            RAW_LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
@@ -2534,6 +2544,7 @@ impl Shadow {
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        RAW_LIVE[1].fetch_add(len as u64, Ordering::Relaxed);
         if window {
             OWNED_LIVE[2].fetch_add(1, Ordering::Relaxed);
         }
@@ -2738,6 +2749,7 @@ impl Shadow {
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        RAW_LIVE[0].fetch_add(len as u64, Ordering::Relaxed);
         Some(shadow)
     }
 

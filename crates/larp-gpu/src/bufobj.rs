@@ -583,6 +583,11 @@ pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
     };
     add(n, 1);
     add(b, bytes.len() as u64);
+    if matches!(why, Sent::Close) {
+        let bucket = SIZE_BOUNDS.iter().position(|&most| bytes.len() <= most).unwrap_or(SIZE_BOUNDS.len());
+        CLOSE_SIZES[bucket].fetch_add(1, Relaxed);
+        CLOSE_SIZES[SIZE_BUCKETS + bucket].fetch_add(bytes.len() as u64, Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     check::sent(object, bytes);
     #[cfg(not(feature = "diagnostics"))]
@@ -670,6 +675,54 @@ const N: usize = BORROWED_RELEASED + 1;
 
 /// Since the start.
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+/// The closes' uploads by the object's size: at most 4 KiB, 64 KiB, 1 MiB,
+/// more; counts, then bytes (for the meter's line, [`meter_line`]).
+const SIZE_BOUNDS: [usize; 3] = [4 << 10, 64 << 10, 1 << 20];
+const SIZE_BUCKETS: usize = SIZE_BOUNDS.len() + 1;
+static CLOSE_SIZES: [AtomicU64; 2 * SIZE_BUCKETS] = [const { AtomicU64::new(0) }; 2 * SIZE_BUCKETS];
+
+/// With LARP_MEM_LOG (the meter's sessions), once a second: what the
+/// buffer objects' uploads from title memory move per frame (each is read on
+/// the title's thread under the uploads' lock, `crate::shadow`), and of the
+/// closes, by size.
+pub(crate) fn meter_line(frames: f64) {
+    use std::sync::Mutex;
+    static LAST: Mutex<([u64; 8], [u64; 2 * SIZE_BUCKETS])> = Mutex::new(([0; 8], [0; 2 * SIZE_BUCKETS]));
+    let ours = [FIRST_USES, FIRST_BYTES, CLOSES, CLOSE_BYTES].map(|i| EVER[i].load(Relaxed));
+    let taken: [u64; 4] = std::array::from_fn(|i| crate::shadow::OWNED_UPLOADS[i].load(Relaxed));
+    let ever: [u64; 8] = std::array::from_fn(|i| if i < 4 { ours[i] } else { taken[i - 4] });
+    let sizes: [u64; 2 * SIZE_BUCKETS] = std::array::from_fn(|i| CLOSE_SIZES[i].load(Relaxed));
+    let (d, z) = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let d: [u64; 8] = std::array::from_fn(|i| ever[i] - last.0[i]);
+        let z: [u64; 2 * SIZE_BUCKETS] = std::array::from_fn(|i| sizes[i] - last.1[i]);
+        *last = (ever, sizes);
+        (d, z)
+    };
+    let per = |v: u64| v as f64 / frames;
+    let mb = |v: u64| v as f64 / 1e6 / frames;
+    tracing::info!(
+        "buffer objects' uploads per frame: first uses {:.1} ({:.2} MB), closes {:.1} ({:.2} MB); closes by size: \
+         up to 4 KiB {:.1} ({:.2} MB), to 64 KiB {:.1} ({:.2} MB), to 1 MiB {:.1} ({:.2} MB), larger {:.1} ({:.2} MB); taken buffers' uploads: first {:.1} ({:.2} MB), at a write's close {:.1} ({:.2} MB)",
+        per(d[0]),
+        mb(d[1]),
+        per(d[2]),
+        mb(d[3]),
+        per(z[0]),
+        mb(z[SIZE_BUCKETS]),
+        per(z[1]),
+        mb(z[SIZE_BUCKETS + 1]),
+        per(z[2]),
+        mb(z[SIZE_BUCKETS + 2]),
+        per(z[3]),
+        mb(z[SIZE_BUCKETS + 3]),
+        per(d[4]),
+        mb(d[5]),
+        per(d[6]),
+        mb(d[7]),
+    );
+}
 
 #[inline]
 fn add(what: usize, n: u64) {

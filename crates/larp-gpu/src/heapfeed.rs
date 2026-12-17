@@ -3398,7 +3398,7 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
-    tracing::debug!(
+    let message = format!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
@@ -3431,6 +3431,12 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
+    // At info with LARP_MEM_LOG (the meter's sessions): how much the title's writes move.
+    if crate::hostmem::mem_log_enabled() {
+        tracing::info!("{message}");
+    } else {
+        tracing::debug!("{message}");
+    }
     lie_line(frames);
     direct::line(frames);
 }
