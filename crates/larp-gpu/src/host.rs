@@ -11359,6 +11359,7 @@ impl Host {
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
         note_hitch_us(HITCH_PRE_PREP, (started - locked).as_micros() as u64);
+        crate::cpusampler::submit_began();
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -11730,6 +11731,7 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
+        crate::cpusampler::submit_prepared();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the

@@ -117,7 +117,29 @@ struct Watched {
 
 /// What a sample is counted under: the thread's name, its place, whether a
 /// submission was under way on some thread, the stack.
-type Key = (u32, u8, bool, Box<[u64]>);
+type Key = (u32, u8, u8, Box<[u64]>);
+
+/// When the host submission now preparing began, as `crate::host::now_ms() + 1`
+/// (0: none preparing): a tick taken while one has gone on for
+/// [`LONG_SUBMIT_MS`] or more marks its samples 2 in the preparing column,
+/// so the profile of long preparings (the hitches') can be read apart.
+static SUBMIT_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const LONG_SUBMIT_MS: u64 = 8;
+
+/// `Host::submit` began preparing (one at a time, under its lock).
+pub(crate) fn submit_began() {
+    SUBMIT_SINCE.store(crate::host::now_ms() + 1, Relaxed);
+}
+
+/// `Host::submit` is prepared.
+pub(crate) fn submit_prepared() {
+    SUBMIT_SINCE.store(0, Relaxed);
+}
+
+fn long_submit_now() -> bool {
+    let since = SUBMIT_SINCE.load(Relaxed);
+    since != 0 && (crate::host::now_ms() + 1).saturating_sub(since) >= LONG_SUBMIT_MS
+}
 
 #[derive(Default, Clone, Copy)]
 struct Count {
@@ -203,6 +225,9 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
         }
         let preparing = places.iter().any(|&(_, p)| crate::submitzones::submitting(p));
         stats.preparing_ticks += u64::from(preparing);
+        let long = long_submit_now();
+        stats.long_submit_ticks += u64::from(long);
+        let preparing: u8 = if long { 2 } else { u8::from(preparing) };
         for t in &mut threads {
             let mut now = 0u64;
             // SAFETY: a handle of ours.
@@ -265,6 +290,7 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
 struct Stats {
     ticks: u64,
     preparing_ticks: u64,
+    long_submit_ticks: u64,
     samples: u64,
     failed: u64,
     lost: u64,
@@ -690,7 +716,7 @@ fn write(
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
     writeln!(
         f,
-        "# larp cpu sampler: tick_ms={} ticks={} preparing_ticks={} samples={} failed={} lost={} distinct={} seconds={:.0}",
+        "# larp cpu sampler: tick_ms={} ticks={} preparing_ticks={} samples={} failed={} lost={} distinct={} seconds={:.0} long_submit_ticks={} long_submit_ms={}",
         TICK.as_millis(),
         stats.ticks,
         stats.preparing_ticks,
@@ -698,7 +724,9 @@ fn write(
         stats.failed,
         stats.lost,
         counts.len(),
-        elapsed.as_secs_f64()
+        elapsed.as_secs_f64(),
+        stats.long_submit_ticks,
+        LONG_SUBMIT_MS
     )?;
     // SAFETY: plain calls; a snapshot of ours.
     unsafe {
@@ -730,7 +758,7 @@ fn write(
             c.cycles,
             names[*id as usize],
             crate::submitzones::published_name(*place),
-            u8::from(*preparing)
+            *preparing
         )?;
         for (i, a) in stack.iter().enumerate() {
             if i > 0 {
@@ -865,10 +893,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("cpu-samples.txt");
         let mut counts: HashMap<Key, Count> = HashMap::new();
-        counts.insert((0, 6, true, vec![1, 0xa, 0xff].into()), Count { samples: 3, cycles: 7 });
-        counts.insert((1, crate::submitzones::NONE, false, vec![2].into()), Count { samples: 1, cycles: 0 });
+        counts.insert((0, 6, 1, vec![1, 0xa, 0xff].into()), Count { samples: 3, cycles: 7 });
+        counts.insert((1, crate::submitzones::NONE, 0, vec![2].into()), Count { samples: 1, cycles: 0 });
         let names = vec!["worker".to_owned(), "other".to_owned()];
-        let stats = Stats { ticks: 10, preparing_ticks: 4, samples: 4, failed: 0, lost: 0 };
+        let stats = Stats { ticks: 10, preparing_ticks: 4, long_submit_ticks: 0, samples: 4, failed: 0, lost: 0 };
         write(&out, &counts, &names, &stats, Duration::from_secs(5)).unwrap();
         let text = std::fs::read_to_string(&out).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
