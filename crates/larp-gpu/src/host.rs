@@ -16044,6 +16044,23 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            if crate::hostmem::mem_log_enabled() {
+                let t: [u64; 6] =
+                    std::array::from_fn(|i| crate::GLOBAL_TABLE_METER[i].swap(0, Ordering::Relaxed));
+                if t[0] > 0 {
+                    tracing::info!(
+                        "global tables' first binds per frame: {:.1}, {:.1} of them waited for another thread's \
+                         rewrite, {:.2} ms waited, {:.2} ms held; binds inside a rewrite that found the table \
+                         unwritten {:.2}; the longest wait {:.1} ms",
+                        t[0] as f64 / logged,
+                        t[1] as f64 / logged,
+                        t[2] as f64 / 1e3 / logged,
+                        t[3] as f64 / 1e3 / logged,
+                        t[4] as f64 / logged,
+                        t[5] as f64 / 1e3,
+                    );
+                }
+            }
             if let Some(places) = crate::submitzones::report(logged) {
                 tracing::info!("places, wall ms/frame (LARP_CPU_SAMPLER): {places}");
             }

@@ -1477,13 +1477,20 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if written {
         return original(context, block);
     }
+    let meter = &larp_gpu::GLOBAL_TABLE_METER;
+    if GLOBAL_TABLE_INSIDE.get() {
+        meter[4].fetch_add(1, Ordering::Relaxed);
+        return original(context, block);
+    }
+    let asked = std::time::Instant::now();
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            meter[1].fetch_add(1, Ordering::Relaxed);
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
                 tracing::debug!(
@@ -1496,6 +1503,11 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    let got = std::time::Instant::now();
+    let waited = got.duration_since(asked).as_micros() as u64;
+    meter[0].fetch_add(1, Ordering::Relaxed);
+    meter[2].fetch_add(waited, Ordering::Relaxed);
+    meter[5].fetch_max(waited, Ordering::Relaxed);
     // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
     // are kept from the draws being translated until it ends. Under the lock
     // above: one rewrite at a time takes the tables' locks.
@@ -1505,6 +1517,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     GLOBAL_TABLE_INSIDE.set(false);
     drop(drained);
     drop(held);
+    meter[3].fetch_add(got.elapsed().as_micros() as u64, Ordering::Relaxed);
     result
 }
 

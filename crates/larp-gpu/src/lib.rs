@@ -154,6 +154,13 @@ pub use host::{
     require_gameplay_device, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
+/// The title's first binds of a global block's table in a frame (the app's
+/// hook, `global_table_bound`), for the meter: binds that took the lock,
+/// those that found another thread in it, microseconds waited and held,
+/// binds inside another's rewrite that found the table unwritten, the
+/// longest wait (microseconds).
+pub static GLOBAL_TABLE_METER: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
