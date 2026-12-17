@@ -763,10 +763,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
             // SAFETY: a thread of this test, not this one.
             if let Some(n) = unsafe { take(h, &mut walker, &mut stack, &mut frames) } {
-                // The leaf in spin_inner, its caller spin_outer one frame up.
-                if frames[0] >= inner && frames[0] < inner + 0x400 {
+                // spin_inner at the leaf or just above it (an unoptimized
+                // build calls helpers from the loop), spin_outer above that.
+                let within = |a: u64, f: u64| a >= f && a < f + 0x400;
+                if let Some(at) = frames[..n.min(4)].iter().position(|&a| within(a, inner)) {
                     hits += 1;
-                    if n > 2 && frames[1..n].iter().any(|&a| a >= outer && a < outer + 0x400) {
+                    if frames[at + 1..n].iter().any(|&a| within(a, outer)) {
                         deep += 1;
                     }
                 }
