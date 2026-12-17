@@ -5,9 +5,12 @@
 //! process: one that ran since the last look (`QueryThreadCycleTime`), or
 //! one inside a place of the submit path ([`crate::submitzones`], waits
 //! included), is stopped (`SuspendThread`), its registers and the top of its
-//! stack taken, and let go again; only then is the copy walked (the unwind
-//! data of the images, `RtlVirtualUnwind`). Nothing is allocated and no lock
-//! taken while a thread is stopped. Each sample carries the thread's name,
+//! stack taken, and let go again; only then is the copy walked, by the
+//! images' unwind data ([`Walker`]). Nothing is allocated and no lock taken
+//! while a thread is stopped, and nothing is read but through
+//! `ReadProcessMemory` (a read that fails instead of faulting) and the copy:
+//! `RtlVirtualUnwind` on a stack the title's code had made faulted (17/12,
+//! a read of 0x200000020028 inside it). Each sample carries the thread's name,
 //! its place, whether a submission was being prepared on any thread, and
 //! the cycles it ran since the last look.
 //!
@@ -26,18 +29,15 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
-    UNW_FLAG_NHANDLER,
+    CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext, ReadProcessMemory,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPTHREAD,
     THREADENTRY32, Thread32First, Thread32Next,
 };
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc, VirtualQuery,
-};
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
     SetThreadPriority, SuspendThread, THREAD_GET_CONTEXT, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
     THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
@@ -52,9 +52,8 @@ const WRITE_EVERY: Duration = Duration::from_secs(30);
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
 /// Bytes of stack copied above the stack pointer.
 const STACK_COPY: usize = 32 * 1024;
-/// Behind the copy, never written: an unwind that reads past the copied
-/// part reads zeros (pages never touched cost no memory).
-const STACK_TAIL: usize = 1024 * 1024;
+/// How often the list of images is read again.
+const IMAGES_EVERY: Duration = Duration::from_secs(10);
 const MOST_FRAMES: usize = 40;
 /// Distinct stacks kept whole; past it a stack is kept by its first
 /// [`SHORT_FRAMES`], and past [`MOST_ENTRIES`] a sample is only counted.
@@ -104,12 +103,6 @@ pub(crate) fn place_is(place: u8) {
     });
 }
 
-/// The submit path's places (`Place::Lock` to `Place::Sync`) and the waits
-/// inside them.
-fn submitting(place: u8) -> bool {
-    place <= 16 || (26..=28).contains(&place)
-}
-
 #[repr(C, align(16))]
 struct Ctx(CONTEXT);
 
@@ -148,16 +141,6 @@ pub fn start() {
     let _ = std::thread::Builder::new().name("larp-cpu-sampler".into()).spawn(move || run(&out));
 }
 
-fn stack_buffer() -> &'static mut [u8] {
-    let len = STACK_COPY + STACK_TAIL;
-    // SAFETY: a fresh allocation of ours, never freed (one per process).
-    unsafe {
-        let p = VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        assert!(!p.is_null(), "cpu sampler: no memory for the stack copy");
-        std::slice::from_raw_parts_mut(p.cast::<u8>(), len)
-    }
-}
-
 fn run(out: &std::path::Path) {
     // SAFETY: plain calls on this thread.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
@@ -167,7 +150,9 @@ fn run(out: &std::path::Path) {
     let mut name_ids: HashMap<String, u32> = HashMap::new();
     let mut threads: Vec<Watched> = Vec::new();
     let mut counts: HashMap<Key, Count> = HashMap::new();
-    let stack = stack_buffer();
+    let mut stack = vec![0u8; STACK_COPY];
+    let mut walker = Walker::new();
+    let mut imaged = Instant::now();
     let mut frames = [0u64; MOST_FRAMES];
     let mut places: Vec<(u32, u8)> = Vec::with_capacity(SLOTS);
     let mut stats = Stats::default();
@@ -181,6 +166,10 @@ fn run(out: &std::path::Path) {
             refreshed = Instant::now();
             refresh(pid, me, &mut threads, &mut names, &mut name_ids);
         }
+        if imaged.elapsed() >= IMAGES_EVERY {
+            imaged = Instant::now();
+            walker.refresh();
+        }
         places.clear();
         for (t, p) in SLOT_TID.iter().zip(&SLOT_PLACE) {
             let (tid, place) = (t.load(Relaxed), p.load(Relaxed));
@@ -188,7 +177,7 @@ fn run(out: &std::path::Path) {
                 places.push((tid, place));
             }
         }
-        let preparing = places.iter().any(|&(_, p)| submitting(p));
+        let preparing = places.iter().any(|&(_, p)| crate::submitzones::submitting(p));
         stats.preparing_ticks += u64::from(preparing);
         for t in &mut threads {
             let mut now = 0u64;
@@ -202,9 +191,8 @@ fn run(out: &std::path::Path) {
             if ran == 0 && place == crate::submitzones::NONE {
                 continue;
             }
-            // SAFETY: the handle has the rights; the stack copy reads only
-            // the committed region the stack pointer is in.
-            let Some(n) = (unsafe { take(t.handle, stack, &mut frames) }) else {
+            // SAFETY: the handle has the rights and is not this thread's.
+            let Some(n) = (unsafe { take(t.handle, &mut walker, &mut stack, &mut frames) }) else {
                 stats.failed += 1;
                 continue;
             };
@@ -323,13 +311,282 @@ fn name_of(h: HANDLE, names: &mut Vec<String>, ids: &mut HashMap<String, u32>) -
     })
 }
 
-/// Stops the thread, takes its registers and the top of its stack, lets it
-/// go, then walks the copy. The frames' count, or `None`.
+/// A read of this process's memory that fails instead of faulting
+/// (`ReadProcessMemory` on the process itself): the sampler reads nothing
+/// of others' memory any other way.
+fn peek(address: u64, buf: &mut [u8]) -> bool {
+    let mut got = 0usize;
+    // SAFETY: the call checks the source; the destination is ours.
+    unsafe {
+        ReadProcessMemory(GetCurrentProcess(), address as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut got) != 0
+            && got == buf.len()
+    }
+}
+
+fn peek_u32(address: u64) -> Option<u32> {
+    let mut b = [0u8; 4];
+    peek(address, &mut b).then(|| u32::from_le_bytes(b))
+}
+
+/// The copy of a thread's stack: `bytes` were at `rsp` and up.
+struct Stack<'a> {
+    rsp: u64,
+    bytes: &'a [u8],
+}
+
+impl Stack<'_> {
+    fn read(&self, address: u64) -> Option<u64> {
+        let at = usize::try_from(address.checked_sub(self.rsp)?).ok()?;
+        let b = self.bytes.get(at..at.checked_add(8)?)?;
+        Some(u64::from_le_bytes(b.try_into().ok()?))
+    }
+}
+
+/// An image of the process (an executable or library) and, once looked
+/// at, a copy of its function table (`.pdata`: begin, end, unwind data).
+struct Image {
+    base: u64,
+    end: u64,
+    table: Option<Vec<[u32; 3]>>,
+}
+
+/// Walks stacks with the images' unwind data, read through [`peek`] and
+/// kept: every read is checked, a stack that cannot be followed ends the
+/// walk. Code outside the images (the title's) ends it too.
+struct Walker {
+    images: Vec<Image>,
+    infos: HashMap<u64, Box<[u8]>>,
+}
+
+const MOST_TABLE: u32 = 64 << 20;
+
+impl Walker {
+    fn new() -> Self {
+        let mut w = Walker { images: Vec::new(), infos: HashMap::new() };
+        w.refresh();
+        w
+    }
+
+    /// The process's images, from a snapshot; tables of those still there kept.
+    fn refresh(&mut self) {
+        // SAFETY: plain calls; a snapshot of ours.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut now = Vec::new();
+        // SAFETY: a plain struct, sized as asked; the snapshot is ours.
+        unsafe {
+            let mut m: MODULEENTRY32W = std::mem::zeroed();
+            m.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+            let mut ok = Module32FirstW(snap, &mut m) != 0;
+            while ok {
+                now.push((m.modBaseAddr as u64, m.modBaseAddr as u64 + u64::from(m.modBaseSize)));
+                ok = Module32NextW(snap, &mut m) != 0;
+            }
+            CloseHandle(snap);
+        }
+        now.sort_unstable();
+        let mut old = std::mem::take(&mut self.images);
+        self.images = now
+            .into_iter()
+            .map(|(base, end)| {
+                let table =
+                    old.iter_mut().find(|i| i.base == base && i.end == end).and_then(|i| i.table.take());
+                Image { base, end, table }
+            })
+            .collect();
+        if self.infos.len() > 200_000 {
+            self.infos.clear();
+        }
+    }
+
+    fn image_of(&self, pc: u64) -> Option<usize> {
+        let i = self.images.partition_point(|m| m.base <= pc).checked_sub(1)?;
+        (pc < self.images[i].end).then_some(i)
+    }
+
+    /// The function entry of `pc` in image `i`: `None` for a leaf (no entry).
+    fn function(&mut self, i: usize, pc: u64) -> Option<[u32; 3]> {
+        let base = self.images[i].base;
+        let table = self.images[i].table.get_or_insert_with(|| table_of(base));
+        let rva = u32::try_from(pc - base).ok()?;
+        let at = table.partition_point(|f| f[0] <= rva).checked_sub(1)?;
+        let f = table[at];
+        (rva < f[1]).then_some(f)
+    }
+
+    /// The unwind data at `address`: header, codes, the chained entry.
+    #[allow(clippy::map_entry)]
+    fn info(&mut self, address: u64) -> Option<&[u8]> {
+        if !self.infos.contains_key(&address) {
+            let mut head = [0u8; 4];
+            if !peek(address, &mut head) {
+                return None;
+            }
+            let codes = usize::from(head[2]).div_ceil(2) * 2;
+            let len = 4 + 2 * codes + if head[0] >> 3 & 4 != 0 { 12 } else { 0 };
+            let mut all = vec![0u8; len];
+            if !peek(address, &mut all) {
+                return None;
+            }
+            self.infos.insert(address, all.into_boxed_slice());
+        }
+        self.infos.get(&address).map(|b| &b[..])
+    }
+
+    /// One frame up from `regs` (`regs[4]` the stack pointer) at `rip`:
+    /// `false` when the walk cannot go on.
+    fn up(&mut self, regs: &mut [u64; 16], rip: &mut u64, stack: &Stack, leaf: bool) -> bool {
+        let pc = *rip;
+        let Some(i) = self.image_of(pc) else {
+            return false;
+        };
+        let base = self.images[i].base;
+        let entry = self.function(i, pc);
+        // A leaf, or the return of an epilog: the return address on top.
+        let at_ret = leaf && {
+            let mut b = [0u8; 1];
+            peek(pc, &mut b) && b[0] == 0xC3
+        };
+        if let Some(f) = entry.filter(|_| !at_ret) {
+            let mut unwind = f[2];
+            let mut offset = Some((pc - base) as u32 - f[0]);
+            for _ in 0..8 {
+                let Some(info) = self.info(base + u64::from(unwind)).map(<[u8]>::to_vec) else {
+                    return false;
+                };
+                match apply(&info, offset, regs, stack) {
+                    Applied::Done => {}
+                    Applied::Machine(r) => {
+                        *rip = r;
+                        return true;
+                    }
+                    Applied::Lost => return false,
+                }
+                if info[0] >> 3 & 4 == 0 {
+                    break;
+                }
+                // The chained entry: its unwind data, all of it applying.
+                let n = info.len();
+                unwind = u32::from_le_bytes(info[n - 4..].try_into().unwrap_or_default());
+                offset = None;
+            }
+        }
+        let Some(ret) = stack.read(regs[4]) else {
+            return false;
+        };
+        *rip = ret;
+        regs[4] = regs[4].wrapping_add(8);
+        true
+    }
+}
+
+enum Applied {
+    Done,
+    /// A machine frame: the return address it held.
+    Machine(u64),
+    Lost,
+}
+
+/// Undoes the prolog an unwind data describes (x64: `UNWIND_INFO` and its
+/// codes); `offset`, the place in the function, leaves out what the prolog
+/// had not done yet.
+fn apply(info: &[u8], offset: Option<u32>, regs: &mut [u64; 16], stack: &Stack) -> Applied {
+    let (prolog, count) = (u32::from(info[1]), usize::from(info[2]));
+    let (fr, fo) = (usize::from(info[3] & 15), u64::from(info[3] >> 4));
+    let code = |k: usize| -> Option<(u8, u8, u8)> {
+        let b = info.get(4 + 2 * k..6 + 2 * k)?;
+        Some((b[0], b[1] & 15, b[1] >> 4))
+    };
+    let slot = |k: usize| -> u64 { info.get(4 + 2 * k..6 + 2 * k).map_or(0, |b| u64::from(u16::from_le_bytes([b[0], b[1]]))) };
+    let mut k = 0;
+    while k < count {
+        let Some((at, op, arg)) = code(k) else {
+            return Applied::Lost;
+        };
+        let slots = match op {
+            1 => if arg == 0 { 2 } else { 3 },
+            4 | 6 | 8 => 2,
+            5 | 7 | 9 => 3,
+            _ => 1,
+        };
+        let done = offset.is_none_or(|o| o >= prolog || u32::from(at) <= o);
+        if done {
+            let r = usize::from(arg);
+            match op {
+                0 => {
+                    let Some(v) = stack.read(regs[4]) else {
+                        return Applied::Lost;
+                    };
+                    regs[r] = v;
+                    regs[4] = regs[4].wrapping_add(8);
+                }
+                1 => regs[4] = regs[4].wrapping_add(if arg == 0 { slot(k + 1) * 8 } else { slot(k + 1) | slot(k + 2) << 16 }),
+                2 => regs[4] = regs[4].wrapping_add(u64::from(arg) * 8 + 8),
+                3 => regs[4] = regs[fr].wrapping_sub(fo * 16),
+                4 | 5 => {
+                    let off = if op == 4 { slot(k + 1) * 8 } else { slot(k + 1) | slot(k + 2) << 16 };
+                    let Some(v) = stack.read(regs[4].wrapping_add(off)) else {
+                        return Applied::Lost;
+                    };
+                    regs[r] = v;
+                }
+                10 => {
+                    let at = regs[4].wrapping_add(if arg == 1 { 8 } else { 0 });
+                    let (Some(ip), Some(sp)) = (stack.read(at), stack.read(at.wrapping_add(24))) else {
+                        return Applied::Lost;
+                    };
+                    regs[4] = sp;
+                    return Applied::Machine(ip);
+                }
+                _ => {}
+            }
+        }
+        k += slots;
+    }
+    Applied::Done
+}
+
+/// A copy of an image's function table, by its headers; empty if unread.
+fn table_of(base: u64) -> Vec<[u32; 3]> {
+    let read = || -> Option<Vec<[u32; 3]>> {
+        let pe = base + u64::from(peek_u32(base + 0x3c)?);
+        if peek_u32(pe)? != 0x4550 {
+            return None;
+        }
+        let mut magic = [0u8; 2];
+        if !peek(pe + 24, &mut magic) || u16::from_le_bytes(magic) != 0x20b {
+            return None;
+        }
+        // The exception directory: optional header + 112, the fourth entry.
+        let (rva, size) = (peek_u32(pe + 24 + 112 + 3 * 8)?, peek_u32(pe + 24 + 112 + 3 * 8 + 4)?);
+        if rva == 0 || size == 0 || size > MOST_TABLE {
+            return None;
+        }
+        let mut raw = vec![0u8; size as usize / 12 * 12];
+        if !peek(base + u64::from(rva), &mut raw) {
+            return None;
+        }
+        Some(
+            raw.chunks_exact(12)
+                .map(|c| {
+                    let w = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
+                    [w(0), w(4), w(8)]
+                })
+                .collect(),
+        )
+    };
+    read().unwrap_or_default()
+}
+
+/// Stops the thread, takes its registers and a copy of the top of its
+/// stack, lets it go, then walks the copy. The frames' count, or `None`.
 ///
 /// # Safety
 /// `h` a thread handle with suspend, context and query rights, not this
-/// thread; `stack` at least [`STACK_COPY`] bytes, with a never-written tail.
-unsafe fn take(h: HANDLE, stack: &mut [u8], frames: &mut [u64; MOST_FRAMES]) -> Option<usize> {
+/// thread.
+unsafe fn take(h: HANDLE, walker: &mut Walker, stack: &mut [u8], frames: &mut [u64; MOST_FRAMES]) -> Option<usize> {
     // SAFETY: a plain struct.
     let mut ctx: Ctx = unsafe { std::mem::zeroed() };
     ctx.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
@@ -342,17 +599,20 @@ unsafe fn take(h: HANDLE, stack: &mut [u8], frames: &mut [u64; MOST_FRAMES]) -> 
     let got = unsafe { GetThreadContext(h, &mut ctx.0) } != 0;
     let mut copied = 0usize;
     if got {
-        let rsp = ctx.0.Rsp as usize;
+        let rsp = ctx.0.Rsp;
         // SAFETY: a plain struct.
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a query of this process's memory.
         if unsafe { VirtualQuery(rsp as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0
             && mbi.State == MEM_COMMIT
         {
-            let end = mbi.BaseAddress as usize + mbi.RegionSize;
-            copied = end.saturating_sub(rsp).min(STACK_COPY);
-            // SAFETY: committed memory of the stopped thread's stack.
-            unsafe { std::ptr::copy_nonoverlapping(rsp as *const u8, stack.as_mut_ptr(), copied) };
+            let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+            let want = (end.saturating_sub(rsp) as usize).min(stack.len());
+            if peek(rsp, &mut stack[..want]) {
+                copied = want;
+            } else if want > 4096 && peek(rsp, &mut stack[..4096]) {
+                copied = 4096;
+            }
         }
     }
     // SAFETY: the caller's handle, suspended above.
@@ -361,53 +621,21 @@ unsafe fn take(h: HANDLE, stack: &mut [u8], frames: &mut [u64; MOST_FRAMES]) -> 
     if !got {
         return None;
     }
-    let orig_rsp = ctx.0.Rsp;
-    let base = stack.as_ptr() as u64;
-    // The walk runs on the copy: stack registers moved into it.
-    ctx.0.Rsp = base;
-    if ctx.0.Rbp >= orig_rsp && ctx.0.Rbp < orig_rsp + copied as u64 {
-        ctx.0.Rbp = ctx.0.Rbp - orig_rsp + base;
-    }
-    let top = base + copied as u64;
+    let c = &ctx.0;
+    let mut regs = [
+        c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15,
+    ];
+    let mut rip = c.Rip;
+    let stack = Stack { rsp: c.Rsp, bytes: &stack[..copied] };
     let mut n = 0;
-    frames[n] = ctx.0.Rip;
+    frames[n] = rip;
     n += 1;
     while n < MOST_FRAMES {
-        let pc = ctx.0.Rip;
-        let mut image = 0u64;
-        // SAFETY: a lookup in the process's unwind tables.
-        let entry = unsafe { RtlLookupFunctionEntry(pc, &mut image, std::ptr::null_mut()) };
-        if entry.is_null() {
-            // A leaf: the return address on top.
-            if ctx.0.Rsp + 8 > top {
-                break;
-            }
-            // SAFETY: inside the copy.
-            ctx.0.Rip = unsafe { (ctx.0.Rsp as *const u64).read_unaligned() };
-            ctx.0.Rsp += 8;
-        } else {
-            let mut data = std::ptr::null_mut();
-            let mut frame = 0u64;
-            // SAFETY: the context points into the copy; a read past the
-            // copied part lands in the buffer's untouched tail (zeros), and
-            // a stack pointer that leaves the copy ends the walk below.
-            unsafe {
-                RtlVirtualUnwind(
-                    UNW_FLAG_NHANDLER,
-                    image,
-                    pc,
-                    entry,
-                    &mut ctx.0,
-                    &mut data,
-                    &mut frame,
-                    std::ptr::null_mut(),
-                )
-            };
-        }
-        if ctx.0.Rip == 0 || ctx.0.Rsp < base || ctx.0.Rsp >= top {
+        let before = regs[4];
+        if !walker.up(&mut regs, &mut rip, &stack, n == 1) || rip == 0 || regs[4] <= before {
             break;
         }
-        frames[n] = ctx.0.Rip;
+        frames[n] = rip;
         n += 1;
     }
     Some(n)
@@ -463,7 +691,7 @@ fn write(
             c.samples,
             c.cycles,
             names[*id as usize],
-            crate::submitzones::name(*place),
+            crate::submitzones::published_name(*place),
             u8::from(*preparing)
         )?;
         for (i, a) in stack.iter().enumerate() {
@@ -515,7 +743,8 @@ mod tests {
             OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, 0, TID.load(Ordering::SeqCst))
         };
         assert!(!h.is_null());
-        let stack = stack_buffer();
+        let mut stack = vec![0u8; STACK_COPY];
+        let mut walker = Walker::new();
         let mut frames = [0u64; MOST_FRAMES];
         let inner = spin_inner as usize as u64;
         let outer = spin_outer as usize as u64;
@@ -523,7 +752,7 @@ mod tests {
         for _ in 0..200 {
             std::thread::sleep(Duration::from_millis(1));
             // SAFETY: a thread of this test, not this one.
-            if let Some(n) = unsafe { take(h, stack, &mut frames) } {
+            if let Some(n) = unsafe { take(h, &mut walker, &mut stack, &mut frames) } {
                 // The leaf in spin_inner, its caller spin_outer one frame up.
                 if frames[0] >= inner && frames[0] < inner + 0x400 {
                     hits += 1;
@@ -609,5 +838,68 @@ mod tests {
         assert!(text.lines().any(|l| l.starts_with("module ") && l.split(' ').count() >= 4), "{text}");
         assert!(text.lines().any(|l| l == "3\t7\tworker\tsteps\t1\t1 a ff"), "{text}");
         assert!(text.lines().any(|l| l == "1\t0\tother\t-\t0\t2"), "{text}");
+    }
+
+    #[test]
+    fn walking_garbage_stops_without_a_fault() {
+        let mut walker = Walker::new();
+        let me = a_busy_thread_is_sampled_with_its_callers as usize as u64;
+        let i = walker.image_of(me).expect("this test's own image");
+        let (lo, hi) = (walker.images[i].base, walker.images[i].end);
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut bytes = vec![0u8; 4096];
+        let mut walks = 0;
+        for round in 0..20_000 {
+            for b in bytes.chunks_exact_mut(8) {
+                // Some words point into the image, as return addresses would.
+                let w = if next() % 3 == 0 { lo + next() % (hi - lo) } else { next() };
+                b.copy_from_slice(&w.to_le_bytes());
+            }
+            let rsp = 0x1000_0000u64 + (round as u64) * 64;
+            let stack = Stack { rsp, bytes: &bytes };
+            let mut regs = [0u64; 16];
+            for r in &mut regs {
+                *r = if next() % 2 == 0 { rsp + next() % 4096 } else { next() };
+            }
+            regs[4] = rsp;
+            let mut rip = lo + next() % (hi - lo);
+            for depth in 0..MOST_FRAMES {
+                let before = regs[4];
+                if !walker.up(&mut regs, &mut rip, &stack, depth == 0) || rip == 0 || regs[4] <= before {
+                    break;
+                }
+            }
+            walks += 1;
+        }
+        assert_eq!(walks, 20_000);
+    }
+
+    #[test]
+    fn reads_outside_memory_fail_instead_of_faulting() {
+        let mut b = [0u8; 8];
+        assert!(!peek(0x2000_0002_0028, &mut b));
+        assert!(!peek(8, &mut b));
+        assert!(table_of(0x2000_0000_0000).is_empty());
+        let v = 0x1122_3344_5566_7788u64;
+        assert!(peek(&v as *const u64 as u64, &mut b));
+        assert_eq!(u64::from_le_bytes(b), v);
+    }
+
+    #[test]
+    fn waits_are_told_with_the_place_they_are_in() {
+        use crate::submitzones::{published_name, submitting};
+        assert_eq!(published_name(crate::submitzones::NONE), "-");
+        assert_eq!(published_name(12), "small_send");
+        assert_eq!(published_name(12 | 3 << 5), "small_send+host_call");
+        assert_eq!(published_name(31 | 3 << 5), "-+host_call");
+        assert_eq!(published_name(22 | 3 << 5), "present+host_call");
+        assert!(submitting(12) && submitting(12 | 3 << 5) && submitting(0));
+        assert!(!submitting(22 | 3 << 5) && !submitting(31 | 3 << 5) && !submitting(crate::submitzones::NONE));
     }
 }

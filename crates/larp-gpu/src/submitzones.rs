@@ -32,6 +32,35 @@ static SPENT_NS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 
 thread_local! {
     static NOW: Cell<(u8, Option<Instant>)> = const { Cell::new((NONE, None)) };
+    /// The last place entered that is not a wait or host call.
+    static OUTER: Cell<u8> = const { Cell::new(NONE) };
+}
+
+/// What the sampler is told of a place: a place as it is; a wait or host
+/// call ([`Kind`]) as the place it is inside (5 bits, 31 for none) and its
+/// kind (bits 5 and 6, 1 to 3).
+fn published(place: u8) -> u8 {
+    if place == NONE || (place as usize) < 26 {
+        OUTER.with(|o| o.set(place));
+        return place;
+    }
+    let outer = OUTER.with(Cell::get);
+    (if outer == NONE { 31 } else { outer & 31 }) | (place - 25) << 5
+}
+
+/// Whether a published place ([`published`]) is inside a submission.
+pub(crate) fn submitting(code: u8) -> bool {
+    code != NONE && code & 31 <= 16
+}
+
+/// The name of a published place: "place", "place+wait", "-" for none.
+pub(crate) fn published_name(code: u8) -> String {
+    if code == NONE {
+        return "-".to_owned();
+    }
+    let (outer, kind) = (code & 31, code >> 5);
+    let outer = if outer == 31 { "-" } else { name(outer) };
+    if kind == 0 { outer.to_owned() } else { format!("{outer}+{}", name(25 + kind)) }
 }
 
 /// A short name of a place number.
@@ -57,7 +86,7 @@ fn switch(next: u8) -> u8 {
             SPENT_NS[was as usize].fetch_add(now.duration_since(since).as_nanos() as u64, Relaxed);
         }
         c.set((next, Some(now)));
-        crate::cpusampler::place_is(next);
+        crate::cpusampler::place_is(published(next));
         was
     })
 }
