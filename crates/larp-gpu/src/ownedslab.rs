@@ -184,6 +184,18 @@ static SHARED_COUNTS: Counts = Counts {
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
 
+/// For the census (`crate::cardmem`): the heaps of host copies kept and
+/// the bytes of the copies alive in them, in the card's memory and in the
+/// PC's (the shared heaps). A heap is let go only with the last copy in it.
+pub(crate) fn census() -> String {
+    let mb = |c: &Counts| (c.kept.load(Relaxed) >> 20, c.live.load(Relaxed) >> 20);
+    let ((card_kept, card_live), (pc_kept, pc_live)) = (mb(&COUNTS), mb(&SHARED_COUNTS));
+    format!(
+        "host copies' slab heaps: in the card's memory {card_kept} MB kept for {card_live} MB of copies alive, \
+         in the PC's memory {pc_kept} MB for {pc_live} MB"
+    )
+}
+
 /// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
