@@ -884,11 +884,15 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
+    let mut titles = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first {
+            titles.push(format!("{}={}", o.def.key, o.number(was)));
+        }
         match o.written() {
             None => {
                 if first
@@ -930,6 +934,7 @@ pub unsafe fn applying(block: *mut u8) {
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
+        tracing::info!("settings: the title's own values at its first apply: {}", titles.join(" "));
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {
