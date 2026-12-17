@@ -62,6 +62,9 @@ const MOST_FRAMES: usize = 40;
 const WHOLE_ENTRIES: usize = 100_000;
 const SHORT_FRAMES: usize = 6;
 const MOST_ENTRIES: usize = 160_000;
+/// Cycles under which a thread in no place is not walked at a tick (about
+/// 30 microseconds).
+const LEAST_RAN: u64 = 100_000;
 /// Entries past [`MOST_ENTRIES`] for samples of a long submission.
 const LONG_EXTRA: usize = 20_000;
 
@@ -99,6 +102,15 @@ impl Drop for Slot {
 
 thread_local! {
     static MY_SLOT: Slot = Slot::claim();
+}
+
+/// The place `tid` published last ([`place_is`]); no allocation or lock.
+fn place_of(tid: u32) -> u8 {
+    SLOT_TID
+        .iter()
+        .zip(&SLOT_PLACE)
+        .find(|(t, _)| t.load(Relaxed) == tid)
+        .map_or(crate::submitzones::NONE, |(_, p)| p.load(Relaxed))
 }
 
 /// Slots found still held by a thread that was gone (its slot not given
@@ -264,11 +276,12 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
                 places.push((tid, place));
             }
         }
-        let preparing = places.iter().any(|&(_, p)| crate::submitzones::submitting(p));
-        stats.preparing_ticks += u64::from(preparing);
-        let long = long_submit_now();
-        stats.long_submit_ticks += u64::from(long);
-        let preparing: u8 = if long { 2 } else { u8::from(preparing) };
+        // A submission preparing now (`Host::submit` prepares one at a time).
+        stats.preparing_ticks += u64::from(SUBMIT_SINCE.load(Relaxed) != 0);
+        stats.long_submit_ticks += u64::from(long_submit_now());
+        // Threads in a place first: a tick walks a hundred stacks or more,
+        // and a place lasts a few milliseconds.
+        threads.sort_by_key(|t| !places.iter().any(|&(tid, _)| tid == t.tid));
         for t in &mut threads {
             let mut now = 0u64;
             // SAFETY: a handle of ours.
@@ -283,15 +296,23 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
                 e.0 += ran;
                 e.1 = t.name;
             }
-            let place = places.iter().find(|&&(tid, _)| tid == t.tid).map_or(crate::submitzones::NONE, |&(_, p)| p);
-            if ran == 0 && place == crate::submitzones::NONE {
+            let placed = places.iter().any(|&(tid, _)| tid == t.tid);
+            // A thread in no place that barely ran is not walked: its time
+            // is counted above, and the walks of the many that wake and wait
+            // again made a tick of 4 ms last 20.
+            if !placed && ran < LEAST_RAN {
+                stats.skipped += 1;
                 continue;
             }
+            let mut place = crate::submitzones::NONE;
             // SAFETY: the handle has the rights and is not this thread's.
-            let Some(n) = (unsafe { take(t.handle, &mut walker, &mut stack, &mut frames) }) else {
+            let Some(n) = (unsafe { take(t.handle, t.tid, &mut place, &mut walker, &mut stack, &mut frames) }) else {
                 stats.failed += 1;
                 continue;
             };
+            // Whether a submission was preparing at this sample (2: for
+            // [`LONG_SUBMIT_MS`] or more).
+            let preparing: u8 = if long_submit_now() { 2 } else { u8::from(SUBMIT_SINCE.load(Relaxed) != 0) };
             stats.samples += 1;
             // A thread inside a submission keeps its whole stack up to the
             // most entries (what its preparing is made of is read by the
@@ -340,6 +361,8 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
 #[derive(Default)]
 struct Stats {
     ticks: u64,
+    /// Threads not walked (in no place, ran under [`LEAST_RAN`] cycles).
+    skipped: u64,
     preparing_ticks: u64,
     long_submit_ticks: u64,
     samples: u64,
@@ -700,7 +723,16 @@ fn table_of(base: u64) -> Vec<[u32; 3]> {
 /// # Safety
 /// `h` a thread handle with suspend, context and query rights, not this
 /// thread.
-unsafe fn take(h: HANDLE, walker: &mut Walker, stack: &mut [u8], frames: &mut [u64; MOST_FRAMES]) -> Option<usize> {
+/// `tid`'s place ([`place_is`]) is read into `place` while the thread is
+/// stopped, so the place and the stack are of the same moment (0: none).
+unsafe fn take(
+    h: HANDLE,
+    tid: u32,
+    place: &mut u8,
+    walker: &mut Walker,
+    stack: &mut [u8],
+    frames: &mut [u64; MOST_FRAMES],
+) -> Option<usize> {
     // SAFETY: a plain struct.
     let mut ctx: Ctx = unsafe { std::mem::zeroed() };
     ctx.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
@@ -711,6 +743,7 @@ unsafe fn take(h: HANDLE, walker: &mut Walker, stack: &mut [u8], frames: &mut [u
     }
     // SAFETY: as above.
     let got = unsafe { GetThreadContext(h, &mut ctx.0) } != 0;
+    *place = if tid == 0 { crate::submitzones::NONE } else { place_of(tid) };
     let mut copied = 0usize;
     if got {
         let rsp = ctx.0.Rsp;
@@ -769,7 +802,7 @@ fn write(
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
     writeln!(
         f,
-        "# larp cpu sampler: tick_ms={} ticks={} preparing_ticks={} samples={} failed={} lost={} distinct={} seconds={:.0} long_submit_ticks={} long_submit_ms={} stale_slots={}",
+        "# larp cpu sampler: tick_ms={} ticks={} preparing_ticks={} samples={} failed={} lost={} distinct={} seconds={:.0} long_submit_ticks={} long_submit_ms={} stale_slots={} skipped={}",
         TICK.as_millis(),
         stats.ticks,
         stats.preparing_ticks,
@@ -780,7 +813,8 @@ fn write(
         elapsed.as_secs_f64(),
         stats.long_submit_ticks,
         LONG_SUBMIT_MS,
-        STALE_SLOTS.load(Relaxed)
+        STALE_SLOTS.load(Relaxed),
+        stats.skipped
     )?;
     // SAFETY: plain calls; a snapshot of ours.
     unsafe {
@@ -872,7 +906,8 @@ mod tests {
         for _ in 0..200 {
             std::thread::sleep(Duration::from_millis(1));
             // SAFETY: a thread of this test, not this one.
-            if let Some(n) = unsafe { take(h, &mut walker, &mut stack, &mut frames) } {
+            let mut place = 0;
+            if let Some(n) = unsafe { take(h, 0, &mut place, &mut walker, &mut stack, &mut frames) } {
                 // spin_inner at the leaf or just above it (an unoptimized
                 // build calls helpers from the loop), spin_outer above that.
                 let within = |a: u64, f: u64| a >= f && a < f + 0x400;
@@ -950,7 +985,7 @@ mod tests {
         counts.insert((0, 6, 1, vec![1, 0xa, 0xff].into()), Count { samples: 3, cycles: 7 });
         counts.insert((1, crate::submitzones::NONE, 0, vec![2].into()), Count { samples: 1, cycles: 0 });
         let names = vec!["worker".to_owned(), "other".to_owned()];
-        let stats = Stats { ticks: 10, preparing_ticks: 4, long_submit_ticks: 0, samples: 4, failed: 0, lost: 0 };
+        let stats = Stats { ticks: 10, skipped: 0, preparing_ticks: 4, long_submit_ticks: 0, samples: 4, failed: 0, lost: 0 };
         write(&out, &counts, &names, &stats, Duration::from_secs(5)).unwrap();
         let text = std::fs::read_to_string(&out).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

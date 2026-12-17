@@ -1067,7 +1067,7 @@ impl Feed {
             } else {
                 assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
                     gap_read(dst.len());
-                take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
+                    take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
                 });
                 // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                 // written sequentially in one burst.
@@ -1583,7 +1583,7 @@ fn flush_sharded_batch(
                     // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                     // written sequentially left-to-right.
                     gap_read(gap_len);
-                        take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                    take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
                 }
                 let dst_off = (w.at - block.start) as usize;
                 let len = usize::from(w.len);
