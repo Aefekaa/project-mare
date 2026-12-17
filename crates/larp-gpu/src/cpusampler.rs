@@ -192,7 +192,7 @@ pub fn start() {
 /// Samples until `stop`, writing `out` every [`WRITE_EVERY`] and at the end.
 /// One log line: the cores each thread name kept busy since the last one
 /// (its threads' cycles over the time-stamp counter's ticks in the window).
-fn window_line(window: &HashMap<u32, u64>, names: &[String], ticks: u64, took: Duration) {
+fn window_line(window: &HashMap<u32, u64>, by_thread: &HashMap<u32, (u64, u32)>, names: &[String], ticks: u64, took: Duration) {
     if ticks == 0 || took.is_zero() {
         return;
     }
@@ -203,6 +203,23 @@ fn window_line(window: &HashMap<u32, u64>, names: &[String], ticks: u64, took: D
     let all: f64 = by.iter().map(|&(c, _)| cores(c)).sum();
     let top = by.iter().take(12).map(|&(c, n)| format!("{n} {:.2}", cores(c))).collect::<Vec<_>>().join(", ");
     tracing::info!("cpu sampler: cores busy over the last {:.0} s: {all:.2} in all; {top}", took.as_secs_f64());
+    // Thread by thread: whether a few threads keep a core each (a spin or a
+    // yield loop) or many share the time.
+    let mut threads: Vec<(u64, u32, u32)> = by_thread.iter().map(|(&tid, &(c, n))| (c, tid, n)).collect();
+    threads.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let over = |most: f64| threads.iter().filter(|t| cores(t.0) >= most).count();
+    let busiest = threads
+        .iter()
+        .take(12)
+        .map(|&(c, tid, n)| format!("{tid} {} {:.2}", names.get(n as usize).map_or("?", String::as_str), cores(c)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!(
+        "cpu sampler: threads that ran {}, of them at 0.5 core or more {}, at 0.9 or more {}; the busiest (id, name, cores): {busiest}",
+        threads.len(),
+        over(0.5),
+        over(0.9),
+    );
 }
 
 fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
@@ -225,6 +242,7 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
     let mut written = Instant::now();
     // Cycles each thread name ran since the last line (`window_line`).
     let mut window: HashMap<u32, u64> = HashMap::new();
+    let mut by_thread: HashMap<u32, (u64, u32)> = HashMap::new();
     // SAFETY: a plain instruction.
     let mut window_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let mut window_at = Instant::now();
@@ -261,6 +279,9 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
             t.cycles = now;
             if ran < 1 << 40 {
                 *window.entry(t.name).or_default() += ran;
+                let e = by_thread.entry(t.tid).or_default();
+                e.0 += ran;
+                e.1 = t.name;
             }
             let place = places.iter().find(|&&(tid, _)| tid == t.tid).map_or(crate::submitzones::NONE, |&(_, p)| p);
             if ran == 0 && place == crate::submitzones::NONE {
@@ -299,8 +320,9 @@ fn run(out: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             // SAFETY: a plain instruction.
             let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-            window_line(&window, &names, tsc.wrapping_sub(window_tsc), window_at.elapsed());
+            window_line(&window, &by_thread, &names, tsc.wrapping_sub(window_tsc), window_at.elapsed());
             window.clear();
+            by_thread.clear();
             (window_tsc, window_at) = (tsc, Instant::now());
             if let Err(e) = write(out, &counts, &names, &stats, started.elapsed()) {
                 tracing::warn!("cpu sampler: could not write {}: {e}", out.display());
