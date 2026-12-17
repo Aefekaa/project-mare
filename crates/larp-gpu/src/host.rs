@@ -15972,7 +15972,7 @@ impl Meter {
                 };
                 #[cfg(not(feature = "diagnostics"))]
                 let sweep = "no sweep in this build";
-                tracing::debug!(
+                tracing::info!(
                     "buffer views picked by index, looked at per frame by what named them: {:.0} written, {:.0} whose \
                      view a release ended, {:.0} whose memory's host copies changed, {:.0} in a pass over all of them, \
                      {sweep}; view slots the title freed per frame: {:.0}, {:.0} of them holding a buffer view (named as \
@@ -15985,7 +15985,7 @@ impl Meter {
                     freed[1],
                 );
             }
-            tracing::debug!(
+            tracing::info!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
                  placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
