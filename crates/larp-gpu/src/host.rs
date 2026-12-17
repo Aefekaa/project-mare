@@ -16045,17 +16045,20 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             if crate::hostmem::mem_log_enabled() {
-                let t: [u64; 6] =
+                let t: [u64; 8] =
                     std::array::from_fn(|i| crate::GLOBAL_TABLE_METER[i].swap(0, Ordering::Relaxed));
                 if t[0] > 0 {
                     tracing::info!(
                         "global tables' first binds per frame: {:.1}, {:.1} of them waited for another thread's \
-                         rewrite, {:.2} ms waited, {:.2} ms held; binds inside a rewrite that found the table \
-                         unwritten {:.2}; the longest wait {:.1} ms",
+                         rewrite, {:.2} ms waited, {:.2} ms held; of the waits, behind another block's rewrite \
+                         {:.1} ({:.2} ms); binds inside the thread's own rewrite that found the table unwritten \
+                         {:.2}; the longest wait {:.1} ms",
                         t[0] as f64 / logged,
                         t[1] as f64 / logged,
                         t[2] as f64 / 1e3 / logged,
                         t[3] as f64 / 1e3 / logged,
+                        t[6] as f64 / logged,
+                        t[7] as f64 / 1e3 / logged,
                         t[4] as f64 / logged,
                         t[5] as f64 / 1e3,
                     );

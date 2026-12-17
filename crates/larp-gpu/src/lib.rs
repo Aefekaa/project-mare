@@ -157,10 +157,13 @@ pub use hostmem::title_wc_heap;
 /// The title's first binds of a global block's table in a frame (the app's
 /// hook, `global_table_bound`), for the meter: binds that took the lock,
 /// those that found another thread in it, microseconds waited and held,
-/// binds inside another's rewrite that found the table unwritten, the
-/// longest wait (microseconds).
-pub static GLOBAL_TABLE_METER: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// binds on a thread inside its own rewrite (of another block) that found
+/// the table unwritten, the longest wait (microseconds); and of the waits,
+/// those that found the block's table still unwritten after the wait (the
+/// other thread rewrote another block: a lock per block would not have
+/// waited) and their microseconds.
+pub static GLOBAL_TABLE_METER: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

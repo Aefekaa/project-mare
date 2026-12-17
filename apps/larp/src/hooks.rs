@@ -1486,10 +1486,12 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         return original(context, block);
     }
     let asked = std::time::Instant::now();
+    let mut contended = false;
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            contended = true;
             meter[1].fetch_add(1, Ordering::Relaxed);
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
@@ -1508,6 +1510,15 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     meter[0].fetch_add(1, Ordering::Relaxed);
     meter[2].fetch_add(waited, Ordering::Relaxed);
     meter[5].fetch_max(waited, Ordering::Relaxed);
+    // Behind another block's rewrite: this block's table is still unwritten.
+    if contended
+        && index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: as above.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 == 0
+    {
+        meter[6].fetch_add(1, Ordering::Relaxed);
+        meter[7].fetch_add(waited, Ordering::Relaxed);
+    }
     // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
     // are kept from the draws being translated until it ends. Under the lock
     // above: one rewrite at a time takes the tables' locks.
