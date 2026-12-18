@@ -74,6 +74,16 @@ same options the tested session used:
 - 12 pipeline workers
 - background shader freeze after 600 s
 
+## First start: give it a couple of minutes
+
+- **Your antivirus may test the exe first.** `vodka.exe` is unsigned, so some
+  antivirus programs (seen with Norton) run a copy of it in a sandbox for about
+  20 seconds and then close that copy. The game window can appear and vanish.
+  The real game starts right after. This can repeat on later starts.
+- **Then nothing seems to happen for about 20 seconds** while about 12 GB are
+  read from disk. Don't close the window.
+- The first start also builds the shader cache, so it is slower.
+
 ## Building
 
 From the `mare` branch, using MSVC and DXC from Windows Kits 10.0.26100:
